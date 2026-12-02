@@ -881,8 +881,10 @@ _assert_contains "default launch: enters an explicit POSIX remote shell" \
   "exec /bin/sh -c '" \
   "$transport_remote_command"
 case "$transport_remote_command" in
-  ' printenv TMUX>/dev/null||exec /bin/sh -c '*) _pass "default launch: execs only outside tmux" ;;
-  *) _fail "default launch: execs only outside tmux" ;;
+  ' printenv TMUX>/dev/null||printenv HERDR_ENV>/dev/null||exec /bin/sh -c '*)
+    _pass "default launch: execs only outside tmux and Herdr"
+    ;;
+  *) _fail "default launch: execs only outside tmux and Herdr" ;;
 esac
 case "$transport_remote_command" in
   *" \\") _pass "default launch: escapes the ; exit that ET appends" ;;
@@ -1643,8 +1645,8 @@ fi
 rm -f "$bootstrap_dir"
 rm -rf "$bootstrap_guard_target"
 
-# ET types the command followed by `; exit`. Outside tmux the bootstrap must
-# replace the login shell. A startup file that attached to tmux first sends
+# ET types the command followed by `; exit`. Outside a mux the bootstrap must
+# replace the login shell. A startup file that attached to a mux first sends
 # the line to a pane's shell instead, which it must leave alone: no exec, and
 # ET's `; exit` must not end it. Check every installed shell family, also
 # under nounset, by running that exact line plus a later command. A hostile
@@ -1671,25 +1673,32 @@ for typed_shell in sh bash bash-nounset zsh zsh-nounset fish; do
       "$typed_shell"
     continue
   fi
-  for typed_tmux in "" /tmp/tmux-test/default,1,0; do
+  for typed_mux in none tmux herdr herdr-empty both; do
     typed_exit=0
     typed_output=$(
-      if [[ -n $typed_tmux ]]; then export TMUX=$typed_tmux; fi
+      unset TMUX HERDR_ENV
+      case $typed_mux in
+        tmux | both) export TMUX=/tmp/tmux-test/default,1,0 ;;
+      esac
+      case $typed_mux in
+        herdr | both) export HERDR_ENV=1 ;;
+        herdr-empty) export HERDR_ENV= ;;
+      esac
       HOME="$typed_shell_home" ZDOTDIR="$typed_shell_home" \
         XDG_CONFIG_HOME="$typed_shell_home" XDG_DATA_HOME="$typed_shell_home" \
         HISTFILE=/dev/null ETTUN_BOOTSTRAP_TIMEOUT="$ETTUN_TEST_TIME_SCALE" \
         "${typed_shell_argv[@]}" "$typed_remote_command" 2>&1
     ) || typed_exit=$?
-    if [[ -z $typed_tmux ]]; then
-      _assert_exit "typed bootstrap ($typed_shell): execs outside tmux" \
+    if [[ $typed_mux == none ]]; then
+      _assert_exit "typed bootstrap ($typed_shell): execs outside a mux" \
         73 "$typed_exit"
       _assert_not_contains \
-        "typed bootstrap ($typed_shell): replaces the shell outside tmux" \
+        "typed bootstrap ($typed_shell): replaces the shell outside a mux" \
         shell-survived "$typed_output"
     else
-      _assert_exit "typed bootstrap in tmux ($typed_shell): keeps the shell" \
+      _assert_exit "typed bootstrap in $typed_mux ($typed_shell): keeps the shell" \
         0 "$typed_exit"
-      _assert_eq "typed bootstrap in tmux ($typed_shell): runs nothing else" \
+      _assert_eq "typed bootstrap in $typed_mux ($typed_shell): runs nothing else" \
         shell-survived "$typed_output"
     fi
   done

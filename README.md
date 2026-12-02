@@ -125,27 +125,26 @@ should use `socat`.
 ### Remote login shells
 
 ET runs `--command` by typing it into the remote login shell after that shell
-starts. A startup file that attaches to tmux, or execs another interactive
-program, receives the command instead: without the measures below, a pane's
-shell would be replaced by the bootstrap, and any other program would just
-receive the typed text. ettun therefore starts the ET session with `NO_TMUX=1`
+starts. A startup file that attaches to tmux or Herdr, or execs another
+interactive program, receives the command instead. A pane's shell would be
+replaced by the bootstrap, and any other program would just receive the
+typed text. ettun therefore starts the ET session with `NO_TMUX=1`
 in the login shell's environment, through ET's `--terminal-path`
 (`env NO_TMUX=1 etterminal`). ettun owns that option: its value replaces one an
 `ETTUN_ET` wrapper passes ahead of ettun's arguments, including
 `--macserver`'s. `env` and `etterminal` must therefore be on the `PATH` of a
 non-interactive SSH command on `VIA` (and on a `--jump-host`); a host that
 needs another etterminal path needs a custom transport adapter. Startup files
-that auto-attach should skip the attach when `NO_TMUX` is set. Interactive `et`
-logins are unaffected.
+that auto-attach should skip the attach when `NO_TMUX` is set, regardless of
+which multiplexer they would use. Interactive `et` logins are unaffected.
 
-As a best-effort fallback, a command that still lands at a tmux pane's shell
-prompt (`TMUX` set) neither replaces nor exits that shell. A full-screen
-program in that pane would still receive it as typed input. Either way the
-tunnel does not start, and ettun keeps waiting for the remote bootstrap until
-it is stopped. This includes a startup file that execs a new tmux session
-without checking `NO_TMUX`: earlier versions ran the bootstrap inside that
-pane, but it is indistinguishable from an attached session, so it must now
-honor `NO_TMUX`.
+As a best-effort fallback, a command that still lands at a tmux or Herdr pane's
+shell prompt (`TMUX` or `HERDR_ENV` set) neither replaces nor exits that shell.
+A full-screen program in that pane would still receive it as typed input.
+Either way the tunnel does not start, and ettun keeps waiting for the remote
+bootstrap until it is stopped. A startup file that starts a new session must
+honor `NO_TMUX` too, because its pane cannot be distinguished from an attached
+session's pane.
 
 ettun passes ET only long options, which ET 7.0 and 7.1 clients parse the same
 way, plus `--no-persist`, which stops a 7.1 client from saving a session record

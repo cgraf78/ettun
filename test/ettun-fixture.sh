@@ -4,9 +4,9 @@
 # shellcheck disable=SC1091,SC2016,SC2034
 set -o pipefail
 export NO_COLOR=1
-# The generated bootstrap refuses to run inside tmux. Suites started from a
-# tmux pane must still exercise it, and the cases that need tmux set it.
-unset TMUX TMUX_PANE
+# The generated bootstrap refuses to run inside a multiplexer. Suites started
+# from a pane must still exercise it, and cases that need a marker set it.
+unset TMUX TMUX_PANE HERDR_ENV
 
 # A non-interactive shell starts an asynchronous simple command (`suite &`)
 # with SIGINT and SIGQUIT ignored, and a Bash started that way can neither
