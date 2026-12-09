@@ -123,6 +123,44 @@ polls = [
     re.compile(r"select\.select\([^)]*,\s*([0-9.]+)\s*\)"),
     re.compile(r"time\.sleep\(\s*([0-9.]+)\s*\)"),
 ]
+# A bare `wait` on a job that never exits has no deadline at all: it stalls
+# the suite until CI cancels the job, with nothing in the log. The fixture's
+# _reap bounds it, so only _reap may wait on a PID directly, as may a wait
+# right after an unconditional SIGKILL of the same PID, which no handler can
+# delay (and whose timing a grace measurement depends on). A `wait` with no
+# PID operand (none at all, `-n`, a `%job`, or a literal) is never exempt.
+# Stub lines open with a quote and run in their own process, so they are not
+# suite waits. A group or subshell opens only before whitespace (`{ wait`,
+# `( wait`) or as `$(`, so Python's `settimeout(wait)` or `{wait}` is not one.
+bare_wait = re.compile(
+    r"""^(?!\s*['"#])"""
+    r"""(?:.*?(?:&&|\|\||;|\$\(|[{(](?=\s)|\bthen|\belse|\bdo)\s*|\s*)"""
+    r"""(?:(?:if|elif|while|until)\s+)?(?:!\s*)?(?:\w+=\S*\s+)*"""
+    r"""(?:(?:builtin|command)\s+)?wait"""
+    r"""(?:\s+(?:-p\s+\w+|-[a-z]+))*(?:\s+--)?"""
+    r"""(?:\s+"?(?:\$\{?(\w+|!)|%\S*|\d+(?![\d>]))"""
+    r"""|\s*(?:$|[;&|)}<>\\]|\d+>))"""
+)
+function_start = re.compile(r"^(\w+)\(\)\s*\{")
+# The exempting kill must open its own command: the second line of a
+# `cond ||` continuation runs only sometimes.
+continued = re.compile(r"(?:&&|\||\\)\s*$")
+
+
+def unbounded_wait(lines, index, function):
+    match = bare_wait.match(lines[index])
+    if not match or function == "_reap":
+        return False
+    if match.group(1) is None:
+        return True
+    earlier = [text for text in lines[:index] if text.strip()]
+    previous = earlier[-1] if earlier else ""
+    before = earlier[-2] if len(earlier) > 1 else ""
+    target = re.escape(match.group(1))
+    killed = rf"^\s*kill\s+-KILL\s+(?:--\s+)?\"?\$\{{?{target}(?!\w)"
+    return not re.search(killed, previous) or bool(continued.search(before))
+
+
 for directory, _, names in os.walk(root):
     for name in sorted(names):
         path = os.path.join(directory, name)
@@ -131,8 +169,15 @@ for directory, _, names in os.walk(root):
                 lines = source.read().splitlines()
         except (OSError, UnicodeDecodeError):
             continue
+        function = None
         for number, line in enumerate(lines, 1):
+            started = function_start.match(line)
+            if started:
+                function = started.group(1)
+            elif line == "}":
+                function = None
             hit = any(pattern.search(line) for pattern in always)
+            hit = hit or unbounded_wait(lines, number - 1, function)
             if python_counted.search(line) or any(
                 pattern.search(line) for pattern in shell_counted
             ):
@@ -158,13 +203,25 @@ printf '%s\n' "deadline = time.monotonic() + $((4 + 4))" \
   "for _ in range($((25 + 25))):" "    poll()" "time.sleep(0.1)" \
   "while ((tries < $((2 + 3)))); do" "  retry" "done" "sleep 0.1" \
   "for _ in {1..$((25 + 25))}; do [[ -e ready ]] && break; sleep 0.1; done" \
+  'wait "$pid" || status=$?' 'if ! wait "$pid"; then' \
+  'kill -KILL "$pid" 2>/dev/null || true' 'wait "$pid" 2>/dev/null || true' \
+  '_reap "$pid" job || status=$?' "'  wait \"\$child\"' \\" \
+  '_reap() {' '  wait "$1" || status=$?' '}' 'kill -KILL "$other"' \
+  'wait "$pid"' 'listener.wait()' 'wait $!' 'wait' 'ready && wait "$pid"' \
+  'wait = 3 * WAIT' '# then wait for it' \
+  'wait -n' 'wait -f "$pid"' 'wait -p done_pid -n' 'wait %1' \
+  'wait 2>/dev/null' 'wait >/dev/null' 'else wait "$pid"' '( wait "$pid" )' \
+  'builtin wait "$pid"' 'command wait "$pid"' 'x=1 wait "$pid"' \
+  'connection.settimeout(wait)' 'print(f"after {wait}s")' \
+  'ready || kill -KILL "$pid"' 'wait "$pid"' \
+  'ready ||' '  kill -KILL "$pid"' 'wait "$pid"' "wait \\" '  "$pid"' \
   >"$timing_lint_sample/stub"
 # Compare flagged line numbers, not a count, so a counted poll's body is
 # proven to end at "done" or a dedent rather than at a later sample's sleep.
-_assert_eq "timing lint: flags literal deadlines but not polls or scaled waits" \
-  "1 2 3 4 8 11 20" \
+_assert_eq "timing lint: flags literal deadlines and bare waits but not polls, scaled waits, or reaps" \
+  "1 2 3 4 8 11 20 21 22 31 33 34 35 38 39 40 41 42 43 44 45 46 47 48 52 55 56" \
   "$(_timing_lint "$timing_lint_sample" | sed 's/^stub:\([0-9]*\):.*/\1/' | tr '\n' ' ' | sed 's/ $//')"
-_assert_eq "timing lint: no literal deadline outside the shared bounds" "" \
+_assert_eq "timing lint: no literal deadline or bare wait outside the shared bounds" "" \
   "$(_timing_lint "$ETTUN_TEST_ROOT/test")"
 
 # The suite-end leak check must recognize this suite's workers by argv.
@@ -177,6 +234,50 @@ kill -KILL "$fake_worker_pid" 2>/dev/null || true
 wait "$fake_worker_pid" 2>/dev/null || true
 _assert_not_contains "suite cleanup: forgets a reaped worker" \
   "$fake_worker_pid" "$(_leaked_workers)"
+
+# A job that never exits must fail its case within the bound, report its
+# process tree and log, and have the whole tree killed, instead of stalling
+# the suite until CI cancels it. The job outlives three shared bounds, so the
+# one-second bound this case gives _reap times out deterministically.
+stuck_child_file="$tmp/reap-stuck-child.pid"
+stuck_log="$tmp/reap-stuck.log"
+printf 'stuck job log line\n' >"$stuck_log"
+stuck_seconds=$((3 * WAIT_DEADLINE_SECONDS))
+_reap_stuck_job() {
+  local stuck_pid stuck_status=0 FAIL=0
+  # Keep the job off this substitution's pipe, which would otherwise stay
+  # open for as long as the job lived.
+  bash -c 'sleep "$1" & printf "%s\n" "$!" >"$2"; wait' _ \
+    "$stuck_seconds" "$stuck_child_file" >/dev/null 2>&1 &
+  stuck_pid=$!
+  _wait_for_file "$stuck_child_file"
+  local WAIT_DEADLINE_SECONDS=1
+  _reap "$stuck_pid" "stuck job" "$stuck_log" 2>&1 || stuck_status=$?
+  printf 'status=%s failures=%s\n' "$stuck_status" "$FAIL"
+}
+stuck_output=$(_reap_stuck_job)
+_assert_contains "reap bound: fails a job that outlives the bound" \
+  "FAIL: stuck job: exits within 1s" "$stuck_output"
+_assert_contains "reap bound: reports the job's process tree" \
+  "sleep $stuck_seconds" "$stuck_output"
+_assert_contains "reap bound: reports the job's log" \
+  "stuck job log line" "$stuck_output"
+_assert_contains "reap bound: returns the killed job's status" \
+  "status=137 failures=1" "$stuck_output"
+stuck_child_pid=
+[[ ! -r "$stuck_child_file" ]] || read -r stuck_child_pid <"$stuck_child_file"
+if [[ "$stuck_child_pid" =~ ^[0-9]+$ ]] &&
+  _wait_for_processes_stopped "$stuck_child_pid"; then
+  _pass "reap bound: kills the job's descendants"
+else
+  _fail "reap bound: kills the job's descendants"
+  [[ ! "$stuck_child_pid" =~ ^[0-9]+$ ]] ||
+    kill -KILL "$stuck_child_pid" 2>/dev/null || true
+fi
+reap_exit_status=0
+bash -c 'exit 7' &
+_reap "$!" "exiting job" || reap_exit_status=$?
+_assert_exit "reap bound: returns a finished job's status" 7 "$reap_exit_status"
 
 # A process census can emit some ordinary rows before failing. Its partial
 # output cannot prove that this suite has no workers left.
@@ -268,7 +369,7 @@ else
   _fail "port probe: holder binds a generated port"
 fi
 kill "$held_port_pid" 2>/dev/null || true
-wait "$held_port_pid" 2>/dev/null || true
+_reap "$held_port_pid" "port probe: holder" || true
 
 echo "=== ettun collision handling ==="
 
@@ -426,7 +527,8 @@ signal_seconds=$(_seconds_until_stopped_after_signal TERM "$signal_tunnel_pid") 
   signal_seconds=
 [[ -n $signal_seconds ]] || kill -KILL "$signal_tunnel_pid" 2>/dev/null || true
 signal_exit=0
-wait "$signal_tunnel_pid" || signal_exit=$?
+_reap "$signal_tunnel_pid" "signal handling: launcher" "$tmp/signal.stderr" ||
+  signal_exit=$?
 _assert_exit "signal handling: preserves TERM status" 143 "$signal_exit"
 if [[ -n $signal_seconds ]] && ! _seconds_below "$signal_seconds" 5; then
   _pass "signal handling: an unanswered stop still retries for 5s"
@@ -473,8 +575,8 @@ for nap_mode in "${nap_modes[@]}"; do
     _fail "parent death$nap_label: adapter child starts"
   read -r sigkill_transport_pid <"$signal_transport_pid_file"
   read -r sigkill_child_pid <"$signal_child_pid_file"
-  kill -KILL "$sigkill_tunnel_pid"
   sigkill_exit=0
+  kill -KILL "$sigkill_tunnel_pid"
   wait "$sigkill_tunnel_pid" 2>/dev/null || sigkill_exit=$?
   _assert_exit "parent death$nap_label: launcher reports SIGKILL" 137 "$sigkill_exit"
   if _wait_for_processes_stopped "$sigkill_transport_pid" "$sigkill_child_pid"; then
@@ -570,7 +672,8 @@ else
   kill -KILL "$silent_tunnel_pid" 2>/dev/null || true
 fi
 silent_exit=0
-wait "$silent_tunnel_pid" || silent_exit=$?
+_reap "$silent_tunnel_pid" "signal handling: silent-control launcher" \
+  "$silent_dir/stderr" || silent_exit=$?
 _assert_exit "signal handling: a second TERM forces an unacknowledged stop" 143 "$silent_exit"
 if [[ -n $silent_transport_pid ]] &&
   _wait_for_processes_stopped "$silent_transport_pid"; then
@@ -597,7 +700,8 @@ _wait_for_file "$delayed_transport_pid_file" ||
 read -r delayed_transport_pid <"$delayed_transport_pid_file"
 kill -TERM "$delayed_tunnel_pid"
 delayed_exit=0
-wait "$delayed_tunnel_pid" || delayed_exit=$?
+_reap "$delayed_tunnel_pid" "signal handling: delayed-control launcher" \
+  "$tmp/delayed.stderr" || delayed_exit=$?
 _assert_exit "signal handling: delayed control preserves TERM status" 143 "$delayed_exit"
 if _wait_for_file "$delayed_control_token_file"; then
   delayed_control_token=$(tr -d '\r\n' <"$delayed_control_token_file")
@@ -642,7 +746,8 @@ read -r dropping_transport_pid <"$dropping_transport_pid_file"
 : >"$dropping_control_gate_file"
 kill -TERM "$dropping_tunnel_pid"
 dropping_exit=0
-wait "$dropping_tunnel_pid" || dropping_exit=$?
+_reap "$dropping_tunnel_pid" "signal handling: early-drop launcher" \
+  "$tmp/dropping.stderr" || dropping_exit=$?
 _assert_exit "signal handling: early-drop control preserves TERM status" 143 "$dropping_exit"
 _wait_for_marker "$dropping_control_dropped_file" ||
   _fail "signal handling: reproduces a locally accepted control drop"
@@ -723,7 +828,8 @@ for drain_mode in "${nap_modes[@]}"; do
     if [[ -z $drain_seconds ]]; then
       kill -KILL "$drain_tunnel_pid" 2>/dev/null || true
     fi
-    wait "$drain_tunnel_pid" || drain_exit=$?
+    _reap "$drain_tunnel_pid" "stop latency ($drain_case)$nap_label: launcher" \
+      "$drain_dir/stderr" || drain_exit=$?
     _assert_exit "stop latency ($drain_case)$nap_label: preserves TERM status" 143 "$drain_exit"
     if [[ -n $drain_seconds ]] && _seconds_below "$drain_seconds" "$drain_bound"; then
       _pass "stop latency ($drain_case)$nap_label: exits within ${drain_bound}s of TERM"
@@ -828,7 +934,8 @@ fi
 if ((terminal_ready == 1)); then
   kill -INT -- "-$terminal_pgid"
   terminal_exit=0
-  wait "$terminal_tunnel_pid" || terminal_exit=$?
+  _reap "$terminal_tunnel_pid" "signal handling: terminal-interrupt launcher" \
+    "$tmp/terminal.stderr" || terminal_exit=$?
   _assert_exit "signal handling: terminal Ctrl-C preserves INT status" 130 "$terminal_exit"
 fi
 if ((terminal_ready == 1)) &&
@@ -853,9 +960,8 @@ if ((terminal_ready == 0)); then
   else
     kill -TERM "$terminal_tunnel_pid" 2>/dev/null || true
   fi
-  _wait_for_processes_stopped "$terminal_tunnel_pid" ||
-    kill -KILL "$terminal_tunnel_pid" 2>/dev/null || true
-  wait "$terminal_tunnel_pid" 2>/dev/null || true
+  _reap "$terminal_tunnel_pid" "signal handling: terminal-interrupt cleanup" \
+    "$tmp/terminal.stderr" || true
 fi
 if [[ -n "$terminal_transport_pid" ]] &&
   _wait_for_processes_stopped "$terminal_transport_pid"; then
@@ -980,7 +1086,8 @@ setup_tunnel_pid=$!
 _wait_for_marker "$setup_ready" || _fail "signal handling: setup reaches token generation"
 kill -TERM "$setup_tunnel_pid"
 setup_exit=0
-wait "$setup_tunnel_pid" || setup_exit=$?
+_reap "$setup_tunnel_pid" "signal handling: setup launcher" \
+  "$tmp/setup.stderr" || setup_exit=$?
 _assert_exit "signal handling: TERM during setup exits" 143 "$setup_exit"
 if [[ ! -s "$setup_transport_log" ]]; then
   _pass "signal handling: TERM during setup launches no transport"
@@ -1125,9 +1232,11 @@ else
 fi
 : >"$identity_mv_release"
 identity_first_exit=0
-wait "$identity_first_pid" || identity_first_exit=$?
+_reap "$identity_first_pid" "client identity fallback: first launch" \
+  "$tmp/identity-first.stderr" || identity_first_exit=$?
 identity_second_exit=0
-wait "$identity_second_pid" || identity_second_exit=$?
+_reap "$identity_second_pid" "client identity fallback: second launch" \
+  "$tmp/identity-second.stderr" || identity_second_exit=$?
 _assert_exit "client identity fallback: elected launch succeeds" \
   0 "$identity_first_exit"
 _assert_exit "client identity fallback: waiting launch succeeds" \
@@ -1252,7 +1361,8 @@ for record_case in attached pre-attachment; do
     record_stop_seconds=
   [[ -n $record_stop_seconds ]] || kill -KILL "$record_pid" 2>/dev/null || true
   record_exit=0
-  wait "$record_pid" || record_exit=$?
+  _reap "$record_pid" "launches ($record_case): launcher" \
+    "$record_dir/stderr" || record_exit=$?
   record_seconds=$(awk -v start="$record_start" -v end="$(_now)" \
     'BEGIN { printf "%.2f", end - start }')
   _assert_exit "launches ($record_case): preserves TERM status" 143 "$record_exit"

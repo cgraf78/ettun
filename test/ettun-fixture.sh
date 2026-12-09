@@ -1139,6 +1139,109 @@ _wait_for_processes_stopped() {
   done
 }
 
+# Print ROOT and every live descendant, one PID per line, in PID order (a
+# stable order lets _kill_process_tree compare snapshots).
+_process_tree() {
+  "$real_ps" -axo pid=,ppid= 2>/dev/null | awk -v root="$1" '
+    { parent[$1] = $2 }
+    END {
+      tree[root] = 1
+      print root
+      do {
+        grew = 0
+        for (pid in parent) {
+          if (!(pid in tree) && (parent[pid] in tree)) {
+            tree[pid] = 1
+            print pid
+            grew = 1
+          }
+        }
+      } while (grew)
+    }' | sort -n
+}
+
+# SIGKILL ROOT's whole tree. A background job shares the suite's process
+# group, so walk parentage instead. Stop each generation before reading the
+# table again, so a parent cannot fork a child past the final snapshot, and
+# kill every PID any snapshot saw: one reparented away from the tree after it
+# was stopped would otherwise stay stopped forever.
+_kill_process_tree() {
+  local root="$1" tree previous='' seen=''
+  # A tree that keeps changing (one that cannot be stopped, or a busy ps
+  # table) must not keep cleanup here forever; kill what was seen by then.
+  local deadline=$((SECONDS + WAIT_DEADLINE_SECONDS))
+  while ((SECONDS < deadline)); do
+    tree=$(_process_tree "$root")
+    [[ "$tree" != "$previous" ]] || break
+    previous=$tree
+    seen+=" $tree"
+    # Word splitting is intentional: signal every PID collected above.
+    # shellcheck disable=SC2086
+    kill -STOP $tree 2>/dev/null || true
+  done
+  # shellcheck disable=SC2086
+  kill -KILL $seen 2>/dev/null || true
+}
+
+# Print what a stuck job is doing: its tree with each process's kernel wait
+# channel, its signal masks (a lost or blocked wake shows up there), and the
+# tail of each LOG it wrote.
+_report_stuck_process() {
+  local root="$1" tree pid log
+  shift
+  tree=$(_process_tree "$root")
+  printf 'stuck process tree of %s:\n' "$root" >&2
+  # procps truncates an unsized wait channel to six characters; other ps
+  # implementations reject the width or the column, so fall back in steps.
+  "$real_ps" -ww -o pid=,ppid=,stat=,wchan:32=,args= -p "${tree//$'\n'/,}" \
+    >&2 2>/dev/null ||
+    "$real_ps" -ww -o pid=,ppid=,stat=,wchan=,args= -p "${tree//$'\n'/,}" \
+      >&2 2>/dev/null ||
+    "$real_ps" -ww -o pid=,ppid=,stat=,args= -p "${tree//$'\n'/,}" >&2 ||
+    true
+  for pid in $tree; do
+    [[ -r "/proc/$pid/status" ]] || continue
+    printf '%s: %s\n' "$pid" "$(awk '/^(State|SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt):/ {
+      printf "%s%s", sep, $0; sep = " " }' "/proc/$pid/status")" >&2
+  done
+  for log in "$@"; do
+    printf -- '--- %s:\n' "$log" >&2
+    tail -n 40 "$log" >&2 2>/dev/null || printf '<unreadable>\n' >&2
+  done
+}
+
+# Reap the background job PID and return its exit status. A bare `wait` on a
+# job that never exits stalls the suite until CI cancels it, with no trace of
+# why. Past the shared bound this instead fails LABEL, reports the job's
+# process tree and the tail of each LOG, and kills the tree, so the suite
+# fails fast with the evidence. The timing lint in ettun-collision-test
+# rejects a bare `wait` anywhere else in the test tree.
+_reap() {
+  local pid="$1" label="$2" status=0 parent self
+  shift 2
+  if ! _wait_for_processes_stopped "$pid"; then
+    _fail "$label: exits within ${WAIT_DEADLINE_SECONDS}s"
+    _report_stuck_process "$pid" "$@"
+    # Only kill our own child. A job this shell already reaped can leave its
+    # PID to an unrelated process, which `wait` below simply rejects. Bash
+    # 3.2 lacks BASHPID; there $$ names this shell only outside a subshell,
+    # so inside one the check falls back to trusting the PID.
+    self=${BASHPID:-}
+    if [[ -z "$self" && "${BASH_SUBSHELL:-0}" == 0 ]]; then
+      self=$$
+    fi
+    parent=$("$real_ps" -o ppid= -p "$pid" 2>/dev/null || true)
+    parent=${parent//[[:space:]]/}
+    if [[ -z "$self" || "$parent" == "$self" ]]; then
+      _kill_process_tree "$pid"
+    else
+      printf '%s is not a child of this shell; left running\n' "$pid" >&2
+    fi
+  fi
+  wait "$pid" 2>/dev/null || status=$?
+  return "$status"
+}
+
 # Drain-latency cases must fail deterministically when a stop path still
 # depends on a 1 s poll, not merely when that poll's phase happens to be
 # unlucky. This sleep stretches exactly `sleep 1` far past every bound, so
