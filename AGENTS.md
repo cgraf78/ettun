@@ -77,7 +77,7 @@ configuration variables, and the adapter protocol.
   skip.
 - `ettun-collision-test` statically rejects literal deadlines in the test
   tree (`monotonic() + N`, `timeout=N`, `read -t N`, `SECONDS + N`, sleeps of
-  0.5 s or more, counted polls) and bare `wait "$pid"` calls. Derive every
+  0.5 s or more, counted polls) and any bare `wait`. Derive every
   wait from `ETTUN_TEST_WAIT_SECONDS` or `ETTUN_TEST_TIME_SCALE`, and reap
   background jobs with the fixture's `_reap`, which kills and reports a job
   that outlives the bound instead of stalling the suite.

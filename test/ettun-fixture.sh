@@ -1167,7 +1167,10 @@ _process_tree() {
 # was stopped would otherwise stay stopped forever.
 _kill_process_tree() {
   local root="$1" tree previous='' seen=''
-  while :; do
+  # A tree that keeps changing (one that cannot be stopped, or a busy ps
+  # table) must not keep cleanup here forever; kill what was seen by then.
+  local deadline=$((SECONDS + WAIT_DEADLINE_SECONDS))
+  while ((SECONDS < deadline)); do
     tree=$(_process_tree "$root")
     [[ "$tree" != "$previous" ]] || break
     previous=$tree
@@ -1214,17 +1217,22 @@ _report_stuck_process() {
 # fails fast with the evidence. The timing lint in ettun-collision-test
 # rejects a bare `wait` anywhere else in the test tree.
 _reap() {
-  local pid="$1" label="$2" status=0 parent
+  local pid="$1" label="$2" status=0 parent self
   shift 2
   if ! _wait_for_processes_stopped "$pid"; then
     _fail "$label: exits within ${WAIT_DEADLINE_SECONDS}s"
     _report_stuck_process "$pid" "$@"
     # Only kill our own child. A job this shell already reaped can leave its
     # PID to an unrelated process, which `wait` below simply rejects. Bash
-    # 3.2 lacks BASHPID, so there the check falls back to trusting the PID.
+    # 3.2 lacks BASHPID; there $$ names this shell only outside a subshell,
+    # so inside one the check falls back to trusting the PID.
+    self=${BASHPID:-}
+    if [[ -z "$self" && "${BASH_SUBSHELL:-0}" == 0 ]]; then
+      self=$$
+    fi
     parent=$("$real_ps" -o ppid= -p "$pid" 2>/dev/null || true)
     parent=${parent//[[:space:]]/}
-    if [[ -z "${BASHPID:-}" || "$parent" == "$BASHPID" ]]; then
+    if [[ -z "$self" || "$parent" == "$self" ]]; then
       _kill_process_tree "$pid"
     else
       printf '%s is not a child of this shell; left running\n' "$pid" >&2
