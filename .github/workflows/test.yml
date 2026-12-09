@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@e9c539904ca43843e65f36b8b8d729db21007cd5
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@54058ae8eb8edd83e935fee08047d54f2191b33f
     with:
       # Signal and job-control behavior differs materially across GNU/Linux,
       # macOS, and Termux. Run the full shared matrix on every PR so a cleanup
@@ -47,7 +47,7 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This gate
       # verifies every unavoidable cgraf78/actions literal still matches that
       # single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@e9c539904ca43843e65f36b8b8d729db21007cd5
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@54058ae8eb8edd83e935fee08047d54f2191b33f
 
   namespace-self-connect:
     name: namespace self-connect regression
