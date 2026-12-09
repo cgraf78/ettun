@@ -773,18 +773,36 @@ trap startup_abort EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# The control handler wakes the supervisor with USR1 when its connection ends
+# (wake_supervisor below). USR1's default action would kill the supervisor and
+# strand its state, so catch it from the start, only recording the wake for
+# nap and reap. Subshells and exec'd commands reset a caught signal, so
+# listeners keep the default action.
+ettun_woken=0
+trap 'ettun_woken=1' USR1
+# POSIX sleep takes whole seconds; fractions are a common extension. Poll in
+# tenths where sleep accepts one, and count every bounded wait in polls of
+# seconds * ettun_hz, so a host whose sleep rejects fractions keeps 1 s polls
+# and no wall-clock bound gets shorter.
+if sleep 0.01 2>/dev/null; then
+  ettun_poll=0.1
+  ettun_hz=10
+else
+  ettun_poll=1
+  ettun_hz=1
+fi
 if ! { exec 7>>"\$startup_lock"; }; then
   fatal 74 startup-lock-file
 fi
 startup_lock_fd_open=1
 startup_attempt=0
-while [ "\$startup_attempt" -lt 12 ]; do
+while [ "\$startup_attempt" -lt \$((12 * ettun_hz)) ]; do
   if flock -n 7; then
     startup_lock_owned=1
     break
   fi
   startup_attempt=\$((startup_attempt + 1))
-  sleep 1
+  sleep "\$ettun_poll"
 done
 if [ "\$startup_lock_owned" -ne 1 ]; then
   fatal 73 startup-lock
@@ -816,6 +834,37 @@ process_is_running() {
   process_state=\$(ps -o stat= -p "\$process_pid" 2>/dev/null || :)
   case "\$process_state" in *Z*) return 1 ;; esac
   return 0
+}
+# Sleep in the background so that a USR1 wake ends the pause at once: a caught
+# signal makes wait return early with a status above 128. Return 1 after a
+# wake, and stop the interrupted sleep. Its output stays off the remote
+# terminal, so a sleep that outlives the supervisor never holds that open.
+nap() {
+  ettun_woken=0
+  sleep "\$1" >/dev/null 2>&1 &
+  nap_pid=\$!
+  nap_status=0
+  wait "\$nap_pid" || nap_status=\$?
+  if [ "\$nap_status" -gt 128 ] && [ "\$ettun_woken" -eq 1 ]; then
+    kill "\$nap_pid" 2>/dev/null || :
+    wait "\$nap_pid" 2>/dev/null || :
+    return 1
+  fi
+  return 0
+}
+# Reap a listener into reap_status. A wake that lands while wait blocks ends
+# it early with a status above 128, which would misreport a clean exit as a
+# failure, so wait again after each wake. Waiting again on a child already
+# collected repeats its status (or reports 127), so a real signal exit stands.
+reap() {
+  while :; do
+    ettun_woken=0
+    reap_status=0
+    wait "\$1" || reap_status=\$?
+    if [ "\$reap_status" -le 128 ] || [ "\$ettun_woken" -eq 0 ]; then
+      return 0
+    fi
+  done
 }
 # Never kill a recycled PID solely because it appears in an owner file. Verify
 # that its command line still names the recorded loopback listener first.
@@ -856,8 +905,8 @@ if [ -d "\$ettun_state" ]; then
       ;;
   esac
   stop_wait=0
-  while [ -d "\$ettun_state" ] && [ "\$stop_wait" -lt 5 ]; do
-    sleep 1
+  while [ -d "\$ettun_state" ] && [ "\$stop_wait" -lt \$((5 * ettun_hz)) ]; do
+    sleep "\$ettun_poll"
     stop_wait=\$((stop_wait + 1))
   done
   if [ -d "\$ettun_state" ]; then
@@ -1000,6 +1049,20 @@ rm -f "\$ettun_owner_tmp" "\$ettun_stop_file" \
 # as proof that its ET forwarding connection is still alive.
 cat >"\$ettun_control_handler" <<'ETTUN_HANDLER'
 #!/bin/sh
+# Wake the supervisor as this connection ends, so it reacts at once instead of
+# at its next poll. Ncat's listener exits on EOF without waiting for this
+# handler, so the listener's parentage cannot vouch for the supervisor here.
+# Like kill_recorded_listener, verify the target's command line instead: the
+# bootstrap runs the supervisor from a staging path that names this attempt's
+# token, which a recycled PID cannot carry.
+wake_supervisor() {
+  case "\$ETTUN_SUPERVISOR_PID" in ''|*[!0-9]*) return ;; esac
+  supervisor_command=\$(ps -ww -o command= -p "\$ETTUN_SUPERVISOR_PID" 2>/dev/null) || return
+  case "\$supervisor_command" in
+    *"\$ETTUN_TOKEN"*) kill -USR1 "\$ETTUN_SUPERVISOR_PID" 2>/dev/null || : ;;
+  esac
+}
+trap wake_supervisor EXIT
 printf '%s\n' "\$ETTUN_CONTROL_MARKER" || exit 0
 received_token=
 IFS= read -r received_token || :
@@ -1040,13 +1103,14 @@ export ETTUN_STOPPED_MARKER="\$ettun_stopped_marker"
 # Child listeners wait on gate files. This lets the supervisor record their PIDs
 # before they accept traffic, closing startup and signal-cleanup races.
 supervisor_pid=\$\$
+export ETTUN_SUPERVISOR_PID="\$supervisor_pid"
 pending_remote_signal=0
 defer_remote_signals
 if [ "\$ettun_local_enabled" -eq 1 ]; then
   if [ "\$ettun_relay" = ncat ]; then
-    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep 1; done; trap '' HUP INT TERM; exec ncat --listen --keep-open --sh-exec "\$ettun_ncat_child_prefix exec ncat -- $target_host $target_port" 127.0.0.1 "\$ettun_relay_port") &
+    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep "\$ettun_poll"; done; trap '' HUP INT TERM; exec ncat --listen --keep-open --sh-exec "\$ettun_ncat_child_prefix exec ncat -- $target_host $target_port" 127.0.0.1 "\$ettun_relay_port") &
   else
-    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep 1; done; trap '' HUP INT TERM; exec socat "TCP-LISTEN:\$ettun_relay_port,bind=127.0.0.1,reuseaddr,fork" "TCP:$target_host:$target_port") &
+    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep "\$ettun_poll"; done; trap '' HUP INT TERM; exec socat "TCP-LISTEN:\$ettun_relay_port,bind=127.0.0.1,reuseaddr,fork" "TCP:$target_host:$target_port") &
   fi
   relay_pid=\$!
 fi
@@ -1055,9 +1119,9 @@ if [ "\$ettun_reverse_enabled" -eq 1 ]; then
   # supervisor owns the stable requested listener, so replacement and cleanup
   # do not depend on reconnecting an abandoned ET terminal first.
   if [ "\$ettun_relay" = ncat ]; then
-    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep 1; done; trap '' HUP INT TERM; exec ncat --listen --keep-open --sh-exec "\$ettun_ncat_child_prefix exec ncat -- 127.0.0.1 $reverse_transport_port" 127.0.0.1 "\$ettun_reverse_port") &
+    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep "\$ettun_poll"; done; trap '' HUP INT TERM; exec ncat --listen --keep-open --sh-exec "\$ettun_ncat_child_prefix exec ncat -- 127.0.0.1 $reverse_transport_port" 127.0.0.1 "\$ettun_reverse_port") &
   else
-    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep 1; done; trap '' HUP INT TERM; exec socat "TCP-LISTEN:\$ettun_reverse_port,bind=127.0.0.1,reuseaddr,fork" "TCP:127.0.0.1:\$ettun_reverse_transport_port") &
+    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep "\$ettun_poll"; done; trap '' HUP INT TERM; exec socat "TCP-LISTEN:\$ettun_reverse_port,bind=127.0.0.1,reuseaddr,fork" "TCP:127.0.0.1:\$ettun_reverse_transport_port") &
   fi
   reverse_pid=\$!
 fi
@@ -1067,10 +1131,39 @@ if [ "\$pending_remote_signal" -ne 0 ]; then
 fi
 publish_owner
 : >"\$ettun_relay_gate" || fatal 74 relay-gate
-# Give each listener one scheduling interval to bind. A random local-relay
-# collision is retryable; the requested reverse port is fixed, so an unowned
-# occupant is an actionable failure rather than a reason to choose a new port.
-sleep 1
+# Give each listener up to the one second this check has always allowed to
+# bind. A bind failure follows its exec within moments, so once every listener
+# has exec'd its relay (its command line names its port) or exited, stop after
+# one more poll. A later failure still ends the supervisor through the
+# data_relays_running checks below. A random local-relay collision is
+# retryable; the requested reverse port is fixed, so an unowned occupant is an
+# actionable failure rather than a reason to choose a new port.
+listener_execd() {
+  listener_command=\$(ps -ww -o command= -p "\$1" 2>/dev/null || :)
+  case "\$listener_command" in
+    *"127.0.0.1 \$2"|*"TCP-LISTEN:\$2,"*) return 0 ;;
+  esac
+  return 1
+}
+data_relays_execd() {
+  if [ "\$ettun_local_enabled" -eq 1 ] && process_is_running "\$relay_pid"; then
+    listener_execd "\$relay_pid" "\$ettun_relay_port" || return 1
+  fi
+  if [ "\$ettun_reverse_enabled" -eq 1 ] && process_is_running "\$reverse_pid"; then
+    listener_execd "\$reverse_pid" "\$ettun_reverse_port" || return 1
+  fi
+  return 0
+}
+bind_polls=0
+bind_grace=2
+while [ "\$bind_polls" -lt "\$ettun_hz" ]; do
+  sleep "\$ettun_poll"
+  bind_polls=\$((bind_polls + 1))
+  if data_relays_execd; then
+    bind_grace=\$((bind_grace - 1))
+    [ "\$bind_grace" -gt 0 ] || break
+  fi
+done
 data_relays_running() {
   if [ "\$ettun_local_enabled" -eq 1 ]; then
     process_is_running "\$relay_pid" || return 1
@@ -1118,7 +1211,7 @@ start_stop_listener() {
     exec 7>&-
     while [ ! -e "\$ettun_stop_gate" ]; do
       kill -0 "\$supervisor_pid" 2>/dev/null || exit 1
-      sleep 1
+      sleep "\$ettun_poll"
     done
     trap '' HUP INT TERM
     if [ "\$ettun_relay" = ncat ]; then
@@ -1148,8 +1241,8 @@ check_stop_listener() {
     return
   fi
   if ! process_is_running "\$stop_pid"; then
-    stop_status=0
-    wait "\$stop_pid" || stop_status=\$?
+    reap "\$stop_pid"
+    stop_status=\$reap_status
     stop_pid=
     if [ "\$stop_status" -ne 0 ]; then
       print_retry_marker
@@ -1175,7 +1268,7 @@ while data_relays_running; do
     exec 7>&-
     while [ ! -e "\$ettun_control_gate" ]; do
       kill -0 "\$supervisor_pid" 2>/dev/null || exit 1
-      sleep 1
+      sleep "\$ettun_poll"
     done
     trap '' HUP INT TERM
     if [ "\$ettun_relay" = ncat ]; then
@@ -1196,6 +1289,7 @@ while data_relays_running; do
   release_startup_lock
   control_attached=0
   control_invalid=0
+  control_polls=0
   while data_relays_running && process_is_running "\$control_pid"; do
     check_stop_listener
     if read_control_line "\$ettun_control_file"; then
@@ -1207,7 +1301,15 @@ while data_relays_running; do
       fi
       break
     fi
-    sleep 1
+    # A client normally attaches within moments. Poll quickly for five
+    # seconds, then back off to the 1 s a slow client always had; the
+    # handler's wake still ends a nap as soon as a connection closes.
+    if [ "\$control_polls" -lt \$((5 * ettun_hz)) ]; then
+      control_polls=\$((control_polls + 1))
+      nap "\$ettun_poll" || :
+    else
+      nap 1 || :
+    fi
   done
   check_stop_listener
   if [ "\$control_attached" -eq 0 ] && \
@@ -1222,9 +1324,13 @@ while data_relays_running; do
     fail_stopped_data_relay
   fi
   if [ "\$control_attached" -eq 1 ]; then
+    # This loop runs for the tunnel's lifetime, so keep its 1 s poll. When the
+    # held stream closes, the handler's wake ends the nap; its listener exits
+    # right behind it, so poll quickly from then on.
+    attached_poll=1
     while data_relays_running && process_is_running "\$control_pid"; do
       check_stop_listener
-      sleep 1
+      nap "\$attached_poll" || attached_poll=\$ettun_poll
     done
     check_stop_listener
     if ! data_relays_running; then
@@ -1234,8 +1340,8 @@ while data_relays_running; do
       fail_stopped_data_relay
     fi
   fi
-  control_status=0
-  wait "\$control_pid" || control_status=\$?
+  reap "\$control_pid"
+  control_status=\$reap_status
   control_pid=
   rm -f "\$ettun_control_gate"
   if [ "\$control_attached" -eq 1 ]; then
@@ -1427,7 +1533,7 @@ force_stop() {
 # Invoked by the signal traps installed below.
 # shellcheck disable=SC2329
 stop_transport() {
-  local status="$1" wait_count=0 stop_connected=0
+  local status="$1" wait_count=0 stop_connected=0 stop_deadline=0 hint_at
   local control_role stop_marker stopped_marker stop_reply
 
   # Signal traps are reentrant. Once graceful shutdown starts, another Ctrl-C
@@ -1446,16 +1552,18 @@ stop_transport() {
   if ((control_attached == 1)) || [[ -e "$runtime_dir/control.attached" ]]; then
     # After attachment, closing the held control stream is the stop request. Keep
     # a stopped transport group runnable so ET can deliver EOF and the remote
-    # supervisor can reap its relay before the launcher exits.
+    # supervisor can reap its relay before the launcher exits. Poll briefly so
+    # the launcher returns as soon as ET exits; the hint still waits ~5 s.
+    hint_at=$((SECONDS + 5))
     while transport_is_running; do
       # A signal can arrive while Bash is handling a stopped transport job.
       # Let the transport consume the control EOF before waiting for its exit.
       kill -CONT -- "-$transport_pid" 2>/dev/null || true
-      wait_count=$((wait_count + 1))
-      if ((wait_count == 5)); then
+      if ((hint_at != 0 && SECONDS >= hint_at)); then
         printf 'ettun: waiting for ET cleanup; press Ctrl-C again to force stop\n' >&2
+        hint_at=0
       fi
-      launcher_sleep 1
+      launcher_sleep 0.1
     done
     return
   fi
@@ -1471,7 +1579,7 @@ stop_transport() {
     # A bootstrap listener is deliberately left empty so its watchdog can reap
     # the remote command after local authentication is cancelled.
     while transport_is_running; do
-      if open_control_stream; then
+      if ((stop_connected == 0)) && open_control_stream; then
         control_role=""
         if IFS= read -r -t 2 -u 9 control_role 2>/dev/null &&
           [[ "$control_role" == ETTUN_CONTROL ]] &&
@@ -1483,18 +1591,23 @@ stop_transport() {
           fi
         fi
         exec 9>&- 9<&-
+        # The acknowledged request needs no repeat. Keep the wait the 1 s
+        # polls allowed for ET to exit: what remained of 30 of them.
+        if ((stop_connected == 1)); then
+          stop_deadline=$((SECONDS + (30 - wait_count)))
+        fi
       fi
       transport_is_running || return
       if ((stop_connected == 0 && wait_count >= 20)); then
         break
       fi
-      if ((stop_connected == 1 && wait_count >= 30)); then
+      if ((stop_connected == 1 && SECONDS >= stop_deadline)); then
         break
       fi
-      wait_count=$((wait_count + 1))
       if ((stop_connected == 1)); then
-        launcher_sleep 1
+        launcher_sleep 0.1
       else
+        wait_count=$((wait_count + 1))
         launcher_sleep 0.25
       fi
     done

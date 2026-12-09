@@ -122,6 +122,10 @@ preferred because its relay preserves transparent half-close behavior. The
 and VNC, but request/response protocols that half-close before reading a reply
 should use `socat`.
 
+Where the `VIA` host's `sleep` accepts fractional seconds, as most do, the
+remote supervisor polls in tenths of a second while it starts and stops;
+otherwise it keeps whole-second polls and the same time limits.
+
 ### Remote login shells
 
 ET runs `--command` by typing it into the remote login shell after that shell
