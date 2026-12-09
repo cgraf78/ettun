@@ -104,8 +104,10 @@ The client needs:
   configured;
 - `base64`, `gzip`, and one of `sha256sum`, `shasum`, or `openssl`;
 - standard Unix tools including `od`, `ps`, `sed`, and `tee`; and
-- `ss` (preferred) or `lsof` for early detection of an occupied local port,
-  plus `perl` (or, without it, `python3`, except on macOS) where available.
+- `ss` (preferred) or `lsof` for early detection of an occupied local port
+  and of a busy local control port (without `ss`, one `lsof` listing per
+  start serves both; see below), plus `perl` (or, without it, `python3`,
+  except on macOS) where available.
   Either attempts the listener's actual loopback bind, which also catches a
   Linux TIME-WAIT left by an outgoing connection; socket tables list TIME-WAIT
   but cannot show whether it blocks a listener. A requested local port that
@@ -266,6 +268,20 @@ connections get ephemeral ports with the parity of `ip_local_port_range`'s
 start (even by default) while any remain, so an unrelated health check or
 similar connection practically never holds a preferred candidate by the time
 the transport binds it.
+
+On a host without `ss`, each `lsof` run can take a second or more, so ettun
+lists every TCP socket with `lsof` once, at the local-port check, and the
+first local-control choice reuses that list instead of running `lsof` again.
+The bind probe still runs fresh for each candidate, a retry checks the
+sockets afresh, and the checks after a transport failure never use the list.
+The list can be arbitrarily old by the time the choice reads it. A new
+127.0.0.1 listener, or a TIME-WAIT that blocks the bind, still fails the
+bind probe, but a `::1` or wildcard listener, or an outgoing connection's
+source port, that appears on the chosen candidate in between goes
+unnoticed; on BSD and macOS the transport can then bind beside such a
+listener. This is the same exposure as the interval between any check and
+the transport's bind, only longer, and candidates spread across 49152-65535
+make it unlikely; it is accepted rather than guarded.
 
 The supervisor records private state beneath
 `${XDG_CACHE_HOME:-$HOME/.cache}/ettun`, serializes replacement with `flock`,

@@ -7,8 +7,9 @@ export NO_COLOR=1
 # The generated bootstrap refuses to run inside a multiplexer. Suites started
 # from a pane must still exercise it, and cases that need a marker set it.
 unset TMUX TMUX_PANE HERDR_ENV
-# Cases choose ettun's nap mode explicitly (see _nap_mode below).
-unset ETTUN_INTERNAL_NAP
+# Cases choose ettun's nap mode and socket-table snapshot explicitly (see
+# _nap_mode below and the snapshot cases in ettun-default-test).
+unset ETTUN_INTERNAL_NAP ETTUN_INTERNAL_PORT_SNAPSHOT
 
 # A non-interactive shell starts an asynchronous simple command (`suite &`)
 # with SIGINT and SIGQUIT ignored, and a Bash started that way can neither
@@ -156,63 +157,114 @@ _write_stub() {
   chmod +x "$path"
 }
 
-# Generated control ports (49152+) overlap the kernel's ephemeral range, where
-# any client connection on the host can already own the port a fixture will
-# later bind. The default path therefore performs the same bind the fixtures
-# will, so ettun skips any candidate that bind would reject. Bake in the suite
-# interpreter: most scenarios that launch ettun directly rather than through
-# _run_ettun do not pass ETTUN_TEST_PYTHON, and an empty interpreter name used
-# to report every candidate as free.
+# The lsof stub answers the three argv shapes ettun uses, chosen from the
+# exact argv so a changed call fails loudly (exit 99, reported through
+# ETTUN_TEST_PORT_PROBE_ERROR, which _run_ettun sets and checks) instead of
+# quietly finding nothing; launches outside _run_ettun see only its stderr:
+# - "-nP -iTCP:PORT -Fn" (port mode) reports the knob owners on PORT.
+#   Generated control ports (49152+) overlap the kernel's ephemeral range,
+#   where any client connection on the host can already own the port a
+#   fixture will later bind. For such a port that no knob owns, this mode
+#   performs the same bind the fixtures will, so ettun skips any candidate
+#   that bind would reject. Bake in the suite interpreter: most scenarios
+#   that launch ettun directly rather than through _run_ettun do not pass
+#   ETTUN_TEST_PYTHON, and an empty interpreter name used to report every
+#   candidate as free.
+# - "-nP -iTCP:PORT -sTCP:LISTEN -Fn" (listen mode) reports a listener on
+#   the port in ETTUN_TEST_LSOF_LISTENER_FILE.
+# - "-nP -iTCP -Fn" (full mode, ettun's snapshot on hosts without ss) lists
+#   the same knob owners as one table in real lsof's -Fn layout (p, f, and n
+#   lines, after unrelated sockets), plus each endpoint in the
+#   space-separated ETTUN_TEST_LSOF_TABLE. It cannot bind-probe candidates,
+#   so cases in this mode put the real perl first on PATH. "Every queried
+#   port is owned" (ETTUN_TEST_LSOF_EXIT=0) has no full-table meaning, so it
+#   needs ETTUN_TEST_LSOF_TABLE there.
+# With ETTUN_TEST_LSOF_MODE_LOG set, each call appends its mode and port, or
+# for full mode the knob endpoints it listed, so a case can prove which path
+# ettun took and what the table held.
 _write_stub "$bin/lsof" \
-  'if [[ " $* " == *" -sTCP:LISTEN "* ]]; then' \
+  'lsof_fail() {' \
+  '  if [[ -n "${ETTUN_TEST_PORT_PROBE_ERROR:-}" ]]; then' \
+  '    printf "lsof stub: %s\n" "$1" >>"$ETTUN_TEST_PORT_PROBE_ERROR"' \
+  '  else' \
+  '    printf "lsof stub: %s\n" "$1" >&2' \
+  '  fi' \
+  '  exit 99' \
+  '}' \
+  'lsof_mode= query_port=' \
+  'if (($# == 3)) && [[ $1 == -nP && $2 == -iTCP && $3 == -Fn ]]; then' \
+  '  lsof_mode=full' \
+  'elif (($# == 3)) && [[ $1 == -nP && $2 =~ ^-iTCP:[0-9]+$ && $3 == -Fn ]]; then' \
+  '  lsof_mode=port query_port=${2#-iTCP:}' \
+  'elif (($# == 4)) && [[ $1 == -nP && $2 =~ ^-iTCP:[0-9]+$ &&' \
+  '  $3 == -sTCP:LISTEN && $4 == -Fn ]]; then' \
+  '  lsof_mode=listen query_port=${2#-iTCP:}' \
+  'else' \
+  '  lsof_fail "unexpected argv: $*"' \
+  'fi' \
+  'if [[ -n "${ETTUN_TEST_LSOF_MODE_LOG:-}" && $lsof_mode != full ]]; then' \
+  '  printf "%s %s\n" "$lsof_mode" "$query_port" >>"$ETTUN_TEST_LSOF_MODE_LOG"' \
+  'fi' \
+  'if [[ $lsof_mode == listen ]]; then' \
   '  listener_port=' \
   '  [[ -z "${ETTUN_TEST_LSOF_LISTENER_FILE:-}" || ! -r "$ETTUN_TEST_LSOF_LISTENER_FILE" ]] ||' \
   '    read -r listener_port <"$ETTUN_TEST_LSOF_LISTENER_FILE"' \
-  '  for arg in "$@"; do' \
-  '    if [[ -n "$listener_port" && "$arg" == "-iTCP:$listener_port" ]]; then' \
-  '      printf "p12345\\nn127.0.0.1:%s\\n" "$listener_port"' \
-  '      exit 0' \
-  '    fi' \
-  '  done' \
+  '  if [[ -n "$listener_port" && "$query_port" == "$listener_port" ]]; then' \
+  '    printf "p12345\\nn127.0.0.1:%s\\n" "$listener_port"' \
+  '    exit 0' \
+  '  fi' \
   '  exit 1' \
   'fi' \
+  'owner_port=' \
   'if [[ -n "${ETTUN_TEST_LSOF_OWNER_FILE:-}" && -r "$ETTUN_TEST_LSOF_OWNER_FILE" ]]; then' \
   '  read -r owner_port <"$ETTUN_TEST_LSOF_OWNER_FILE"' \
-  '  for arg in "$@"; do' \
-  '    if [[ "$arg" == "-iTCP:$owner_port" ]]; then' \
-  '      printf "p12345\\nn127.0.0.1:%s->127.0.0.1:443\\n" "$owner_port"' \
-  '      exit 0' \
-  '    fi' \
-  '  done' \
   'fi' \
-  'if [[ -n "${ETTUN_TEST_LSOF_ESTABLISHED_PORT:-}" ]]; then' \
-  '  for arg in "$@"; do' \
-  '    if [[ "$arg" == "-iTCP:$ETTUN_TEST_LSOF_ESTABLISHED_PORT" ]]; then' \
-  '      printf "p12345\\nn127.0.0.1:%s->127.0.0.1:443\\n" "$ETTUN_TEST_LSOF_ESTABLISHED_PORT"' \
-  '      exit 0' \
-  '    fi' \
+  'if [[ $lsof_mode == full ]]; then' \
+  '  entries=()' \
+  '  [[ -z "$owner_port" ]] || entries+=("127.0.0.1:$owner_port->127.0.0.1:443")' \
+  '  [[ -z "${ETTUN_TEST_LSOF_ESTABLISHED_PORT:-}" ]] ||' \
+  '    entries+=("127.0.0.1:$ETTUN_TEST_LSOF_ESTABLISHED_PORT->127.0.0.1:443")' \
+  '  [[ -z "${ETTUN_TEST_LSOF_REMOTE_PORT:-}" ]] ||' \
+  '    entries+=("127.0.0.1:54321->127.0.0.1:$ETTUN_TEST_LSOF_REMOTE_PORT")' \
+  '  table_entries=()' \
+  '  read -r -a table_entries <<<"${ETTUN_TEST_LSOF_TABLE:-}"' \
+  '  if [[ "${ETTUN_TEST_LSOF_EXIT:-}" == 0 ]] && ((${#table_entries[@]} == 0)); then' \
+  '    lsof_fail "ETTUN_TEST_LSOF_EXIT=0 needs ETTUN_TEST_LSOF_TABLE in full mode"' \
+  '  fi' \
+  '  entries+=(${table_entries[@]+"${table_entries[@]}"})' \
+  '  # Unrelated sockets first, so the parser must skip p and f lines.' \
+  '  printf "p1\\nf4\\nn127.0.0.1:2->127.0.0.1:4\\nf5\\nn*:3\\np12345\\n"' \
+  '  descriptor=6' \
+  '  for entry in ${entries[@]+"${entries[@]}"}; do' \
+  '    printf "f%s\\nn%s\\n" "$descriptor" "$entry"' \
+  '    descriptor=$((descriptor + 1))' \
   '  done' \
+  '  if [[ -n "${ETTUN_TEST_LSOF_MODE_LOG:-}" ]]; then' \
+  '    printf "full %s\\n" "${entries[*]+"${entries[*]}"}" >>"$ETTUN_TEST_LSOF_MODE_LOG"' \
+  '  fi' \
+  '  exit "${ETTUN_TEST_LSOF_EXIT:-0}"' \
   'fi' \
-  'if [[ -n "${ETTUN_TEST_LSOF_REMOTE_PORT:-}" ]]; then' \
-  '  for arg in "$@"; do' \
-  '    if [[ "$arg" == "-iTCP:$ETTUN_TEST_LSOF_REMOTE_PORT" ]]; then' \
-  '      printf "p12345\\nn127.0.0.1:54321->127.0.0.1:%s\\n" "$ETTUN_TEST_LSOF_REMOTE_PORT"' \
-  '      exit 0' \
-  '    fi' \
-  '  done' \
+  'if [[ -n "$owner_port" && "$query_port" == "$owner_port" ]]; then' \
+  '  printf "p12345\\nn127.0.0.1:%s->127.0.0.1:443\\n" "$owner_port"' \
+  '  exit 0' \
+  'fi' \
+  'if [[ -n "${ETTUN_TEST_LSOF_ESTABLISHED_PORT:-}" &&' \
+  '  "$query_port" == "$ETTUN_TEST_LSOF_ESTABLISHED_PORT" ]]; then' \
+  '  printf "p12345\\nn127.0.0.1:%s->127.0.0.1:443\\n" "$query_port"' \
+  '  exit 0' \
+  'fi' \
+  'if [[ -n "${ETTUN_TEST_LSOF_REMOTE_PORT:-}" &&' \
+  '  "$query_port" == "$ETTUN_TEST_LSOF_REMOTE_PORT" ]]; then' \
+  '  printf "p12345\\nn127.0.0.1:54321->127.0.0.1:%s\\n" "$query_port"' \
+  '  exit 0' \
   'fi' \
   'if [[ -n "${ETTUN_TEST_LSOF_EXIT:-}" ]]; then' \
-  '  if [[ "$ETTUN_TEST_LSOF_EXIT" == 0 ]]; then' \
-  '    for arg in "$@"; do' \
-  '      [[ "$arg" == -iTCP:* ]] && printf "p12345\\nn*:%s\\n" "${arg#-iTCP:}"' \
-  '    done' \
-  '  fi' \
+  '  [[ "$ETTUN_TEST_LSOF_EXIT" != 0 ]] || printf "p12345\\nn*:%s\\n" "$query_port"' \
   '  exit "$ETTUN_TEST_LSOF_EXIT"' \
   'fi' \
   "test_python=$test_python_q" \
-  'probe_port=' \
-  'for arg in "$@"; do [[ "$arg" == -iTCP:* ]] && probe_port=${arg#-iTCP:}; done' \
-  'if [[ "$probe_port" =~ ^[0-9]+$ ]] && ((probe_port >= 49152)); then' \
+  'probe_port=$query_port' \
+  'if ((probe_port >= 49152)); then' \
   '  "${ETTUN_TEST_PYTHON:-$test_python}" - "$probe_port" <<PY' \
   'import errno' \
   'import os' \
@@ -270,6 +322,7 @@ nc_bin="$tmp/nc-bin"
 mkdir -p "$nc_bin"
 _write_stub "$nc_bin/nc" 'exit "${ETTUN_TEST_NC_EXIT:-1}"'
 _write_stub "$bin/et" \
+  '[[ -z "${ETTUN_TEST_RECORD_LOG:-}" ]] || printf "PHASE transport\n" >>"$ETTUN_TEST_RECORD_LOG"' \
   'printf "et\n" >>"$ETTUN_TEST_LOG"' \
   'previous= tunnel_spec= typed=' \
   'for arg in "$@"; do' \
@@ -1166,41 +1219,49 @@ nap_bash_major=$(PATH="$bin:$test_extended_system_path" bash -c 'printf %s "${BA
 # the parent's argv: "worker" for the transport worker, "ettun" for the
 # launcher, its control helper subshell, and their command substitutions,
 # "other" for the adapter and everything below it. A case appends
-# "PHASE NAME" lines to the log to split it into phases.
-recorder_bin="$tmp/recorder-bin"
-mkdir -p "$recorder_bin"
+# "PHASE NAME" lines to the log to split it into phases; the et stub
+# appends "PHASE transport" each time it starts. _write_recorder DIR
+# LOOKUP_PATH builds another recorder over a different PATH; a tool
+# LOOKUP_PATH lacks is not wrapped, so it stays missing.
 printf -v recorder_script_q '%q' "$SCRIPT"
-for recorded_tool in awk base64 cat chmod gzip grep head lsof mkdir mkfifo \
-  mktemp mv od openssl perl ps rm rmdir sed sha256sum shasum sleep ss tee tr \
-  wc; do
-  recorded_real=$(PATH="$bin:$test_extended_system_path" type -P "$recorded_tool") ||
-    continue
-  printf -v recorded_real_q '%q' "$recorded_real"
-  _write_stub "$recorder_bin/$recorded_tool" \
-    "real_tool=$recorded_real_q" \
-    "real_ps=$real_ps_q" \
-    "ettun_script=$recorder_script_q" \
-    'if [[ -n "${ETTUN_TEST_RECORD_LOG:-}" ]]; then' \
-    '  # Read /proc where it exists: a ps per recorded launch would slow the' \
-    '  # polls being measured.' \
-    '  parent=' \
-    '  if [[ -r /proc/$PPID/cmdline ]]; then' \
-    '    while IFS= read -r -d "" parent_arg; do' \
-    '      parent+=" $parent_arg"' \
-    '    done </proc/$PPID/cmdline' \
-    '    parent+=" "' \
-    '  else' \
-    '    parent=$("$real_ps" -ww -o args= -p "$PPID" 2>/dev/null </dev/null)' \
-    '  fi' \
-    '  case $parent in' \
-    '    *" --ettun-transport-worker "*) role=worker ;;' \
-    '    *"$ettun_script"*) role=ettun ;;' \
-    '    *) role=other ;;' \
-    '  esac' \
-    '  printf "%s %s %s %s\n" "$PPID" "$role" "${0##*/}" "$*" >>"$ETTUN_TEST_RECORD_LOG"' \
-    'fi' \
-    'exec "$real_tool" "$@"'
-done
+_write_recorder() {
+  local recorder_dir="$1" lookup_path="$2" recorded_tool recorded_real
+  local recorded_real_q
+
+  mkdir -p "$recorder_dir"
+  for recorded_tool in awk base64 cat chmod gzip grep head lsof mkdir mkfifo \
+    mktemp mv od openssl perl ps rm rmdir sed sha256sum shasum sleep ss tee \
+    tr wc; do
+    recorded_real=$(PATH="$lookup_path" type -P "$recorded_tool") || continue
+    printf -v recorded_real_q '%q' "$recorded_real"
+    _write_stub "$recorder_dir/$recorded_tool" \
+      "real_tool=$recorded_real_q" \
+      "real_ps=$real_ps_q" \
+      "ettun_script=$recorder_script_q" \
+      'if [[ -n "${ETTUN_TEST_RECORD_LOG:-}" ]]; then' \
+      '  # Read /proc where it exists: a ps per recorded launch would slow the' \
+      '  # polls being measured.' \
+      '  parent=' \
+      '  if [[ -r /proc/$PPID/cmdline ]]; then' \
+      '    while IFS= read -r -d "" parent_arg; do' \
+      '      parent+=" $parent_arg"' \
+      '    done </proc/$PPID/cmdline' \
+      '    parent+=" "' \
+      '  else' \
+      '    parent=$("$real_ps" -ww -o args= -p "$PPID" 2>/dev/null </dev/null)' \
+      '  fi' \
+      '  case $parent in' \
+      '    *" --ettun-transport-worker "*) role=worker ;;' \
+      '    *"$ettun_script"*) role=ettun ;;' \
+      '    *) role=other ;;' \
+      '  esac' \
+      '  printf "%s %s %s %s\n" "$PPID" "$role" "${0##*/}" "$*" >>"$ETTUN_TEST_RECORD_LOG"' \
+      'fi' \
+      'exec "$real_tool" "$@"'
+  done
+}
+recorder_bin="$tmp/recorder-bin"
+_write_recorder "$recorder_bin" "$bin:$test_extended_system_path"
 
 # Print the recorded launches of TOOL by ettun's own processes (roles ettun
 # and worker), optionally only those after the "PHASE NAME" line.

@@ -41,6 +41,15 @@ load measurements.
   bind on the host. They run once with perl when it is installed and once on a
   PATH that mirrors the system directories without perl, so the python3
   fallback is covered wherever ettun uses it (everywhere but macOS).
+  The socket-table snapshot cases run on a PATH that mirrors the fixture and
+  system directories without `ss`, with the real perl first, mostly behind
+  an exec recorder: one full-table `lsof` per start that the first control
+  choice reuses, fresh probes on a retry and after a transport failure, the
+  hidden `off` switch, a skipped first attempt, a reverse-only start, a
+  failing `ss`, a missing `lsof`, and one case with the system `lsof` and a
+  `::1`-only listener that only the parsed table can see. The bind-probe
+  cases run again on that PATH, and static checks pin the snapshot's single
+  sources and lifetime.
   Cases that run real listeners on generated ports retry with a fresh launch
   when the supervisor's own collision marker shows host traffic took a port,
   and the losing-transport cases retry with fresh ports when the stub reports
@@ -52,13 +61,18 @@ load measurements.
 - `ettun-fixture.sh` creates isolated command stubs and shared transport
   fixtures. It is sourced by the suites and is not an independent entrypoint.
   Its `perl` stub keeps most cases on the stubbed socket-table checks so
-  fixed fixture ports do not depend on the host's real sockets. Its
+  fixed fixture ports do not depend on the host's real sockets. Its `lsof`
+  stub picks a mode from the exact argv (per port, listener, or the full
+  table, which lists the knob owners plus `ETTUN_TEST_LSOF_TABLE` in real
+  `-Fn` layout), fails loudly on any other shape, and logs each call's mode
+  to `ETTUN_TEST_LSOF_MODE_LOG`. Its
   stretched `sleep` turns any one-second poll left on a stop path into a
   failure rather than a lucky pass. Its exec recorder wraps common tools,
   logs each launch with the launching process's role (`ettun` for the
   launcher or its control helper, `worker`, or `other`) to
   `ETTUN_TEST_RECORD_LOG`, and runs the real tool; a case appends `PHASE`
-  lines to split the log. When a
+  lines to split the log, the `et` stub appends `PHASE transport`, and
+  `_write_recorder` builds a recorder over another PATH. When a
   caller starts a suite with SIGINT and SIGQUIT ignored, as a script's
   `suite &` does, the fixture re-executes it with default dispositions so
   the terminal Ctrl-C cases stay meaningful.

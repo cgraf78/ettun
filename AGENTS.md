@@ -44,6 +44,16 @@ configuration variables, and the adapter protocol.
   starts its drains while the previous attempt's fd 6 is still open, so
   they close it explicitly. Older Bashes and `ETTUN_INTERNAL_NAP=sleep` (a
   hidden test switch) keep the `sleep` fallback.
+- Without `ss`, the local-port check takes one full-table
+  `lsof -nP -iTCP -Fn` snapshot, and only that check and the first
+  local-control-port choice read it, through `startup_port_has_owner`. The
+  launcher clears it right after that choice, so retries and the checks
+  after a transport failure probe afresh; the bind probe is never cached,
+  and hosts with `ss` (working or not) never take one.
+  `ETTUN_INTERNAL_PORT_SNAPSHOT=off` (a hidden test switch, which the
+  fixture unsets) keeps the per-port `lsof` checks. `endpoints_own_port` is
+  the only owner matcher. Static checks in `ettun-default-test` pin the
+  single full-table argv, the matcher, and the snapshot's lifetime.
 - The README names Bash 3.2 as the minimum but says CI does not test it:
   there is no `macos-bash32` job and the macOS leg runs Homebrew Bash. On
   macOS, check with `PATH="/bin:$PATH" test/run`. `/bin/bash test/run` runs
