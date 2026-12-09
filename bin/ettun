@@ -840,7 +840,12 @@ process_is_running() {
 # wake, and stop the interrupted sleep. Its output stays off the remote
 # terminal, so a sleep that outlives the supervisor never holds that open.
 nap() {
-  ettun_woken=0
+  # A wake that landed between naps (for example during a ps check) still
+  # ends this pause, rather than being cleared and lost.
+  if [ "\$ettun_woken" -eq 1 ]; then
+    ettun_woken=0
+    return 1
+  fi
   sleep "\$1" >/dev/null 2>&1 &
   nap_pid=\$!
   nap_status=0
@@ -1594,7 +1599,9 @@ stop_transport() {
         # The acknowledged request needs no repeat. Keep the wait the 1 s
         # polls allowed for ET to exit: what remained of 30 of them.
         if ((stop_connected == 1)); then
-          stop_deadline=$((SECONDS + (30 - wait_count)))
+          # SECONDS counts whole seconds; one more keeps the wait from ever
+          # being shorter than the polls it replaces.
+          stop_deadline=$((SECONDS + (30 - wait_count) + 1))
         fi
       fi
       transport_is_running || return
