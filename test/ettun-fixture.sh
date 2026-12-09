@@ -158,9 +158,11 @@ _write_stub() {
 }
 
 # The lsof stub answers the three argv shapes ettun uses, chosen from the
-# exact argv so a changed call fails loudly (exit 99, reported through
-# ETTUN_TEST_PORT_PROBE_ERROR, which _run_ettun sets and checks) instead of
-# quietly finding nothing; launches outside _run_ettun see only its stderr:
+# exact argv so a changed call exits 99 instead of quietly finding nothing.
+# The message goes to ETTUN_TEST_PORT_PROBE_ERROR, which _run_ettun sets and
+# turns into a failure. Outside _run_ettun it goes to stderr, which ettun
+# discards along with lsof's status, so there a violation is silent; cases
+# that depend on the stub's modes run through _run_ettun.
 # - "-nP -iTCP:PORT -Fn" (port mode) reports the knob owners on PORT.
 #   Generated control ports (49152+) overlap the kernel's ephemeral range,
 #   where any client connection on the host can already own the port a

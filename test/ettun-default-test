@@ -1188,17 +1188,90 @@ _snapshot_static_checks() {
     _fail "snapshot static: set at top level, taken, then cleared after the first choice before any transport (lines '$init_line' '$take_line' '$choose_line' '$clear_line' '$run_line')"
   fi
   _assert_eq "snapshot static: no startup lookup after the clear" "" \
-    "$(awk -v from="$clear_line" 'NR > from && /startup_/ { print NR ": " $0 }' \
+    "$(awk -v from="$clear_line" \
+      'NR > from && /startup_port_has_owner|control_port_in_use/ { print NR ": " $0 }' \
       "$SCRIPT")"
+  # Caller allowlists: a lookup called from any other function (one
+  # defined above the clear, say) would also read a held snapshot.
+  _assert_eq "snapshot static: only the local check and control_port_in_use call startup_port_has_owner" "" \
+    "$(_lines_outside_functions "startup_port_has_owner control_port_in_use" \
+      'startup_port_has_owner' '  if startup_port_has_owner "$local_port"; then')"
+  _assert_eq "snapshot static: only choose_local_control_port calls control_port_in_use" "" \
+    "$(_lines_outside_functions "control_port_in_use choose_local_control_port" \
+      'control_port_in_use')"
+  _assert_eq "snapshot static: both lookups have their callers" "1 2" \
+    "$(grep -c '^  if startup_port_has_owner "$local_port"; then$' "$SCRIPT") $(
+      _function_body choose_local_control_port | grep -c 'control_port_in_use'
+    )"
   _assert_eq "snapshot static: the fixture unsets the hidden switch" 1 \
     "$(grep -c '^unset .*ETTUN_INTERNAL_PORT_SNAPSHOT' \
       "$ETTUN_TEST_ROOT/test/ettun-fixture.sh")"
+}
+
+# Run bin/ettun's own take_port_snapshot and read_lsof_endpoints in a
+# scratch Bash, with lsof and the gate stubbed. With PARSE "fail" the parse
+# stands in for a here-string that cannot be created (a full /tmp), which
+# skips the function with status 1. Print take_port_snapshot's status, the
+# ready flag, the snapshot size, and read_lsof_endpoints' status on empty
+# input.
+_snapshot_parse_unit() {
+  local definitions name
+
+  definitions=$(
+    for name in read_lsof_endpoints take_port_snapshot; do
+      printf '%s() {\n%s\n}\n' "$name" "$(_function_body "$name")"
+    done
+  )
+  "$real_bash" -c '
+    set -u
+    eval "$1"
+    port_snapshot_wanted() { return 0; }
+    lsof() { printf "p1\nf3\nn*:%s\n" 5000; }
+    empty_status=0
+    read_lsof_endpoints <<<"" || empty_status=$?
+    [[ $2 != fail ]] || read_lsof_endpoints() { return 1; }
+    port_snapshot_endpoints=() port_snapshot_ready=0 lsof_endpoints=()
+    take_status=0
+    take_port_snapshot || take_status=$?
+    printf "%s %s %s %s\n" "$take_status" "$port_snapshot_ready" \
+      "${#port_snapshot_endpoints[@]}" "$empty_status"
+  ' _ "$definitions" "$1"
+}
+
+_snapshot_unit_checks() {
+  local stub_status stub_output stub_error
+
+  _assert_eq "snapshot unit: a parsed table is ready" "0 1 1 0" \
+    "$(_snapshot_parse_unit ok)"
+  _assert_eq "snapshot unit: a failed parse leaves the snapshot unready" \
+    "0 0 0 0" "$(_snapshot_parse_unit fail)"
+
+  # The lsof stub's contract: an argv shape ettun does not use, or "every
+  # queried port is owned" in full-table mode, exits 99 with a message, on
+  # stderr or in ETTUN_TEST_PORT_PROBE_ERROR when that is set.
+  stub_status=0
+  stub_output=$(env -u ETTUN_TEST_PORT_PROBE_ERROR "$bin/lsof" -iTCP:5 2>&1) ||
+    stub_status=$?
+  _assert_exit "lsof stub: an unknown argv exits 99" 99 "$stub_status"
+  _assert_contains "lsof stub: an unknown argv names itself" \
+    "unexpected argv: -iTCP:5" "$stub_output"
+  stub_error="$tmp/lsof-stub-error"
+  rm -f "$stub_error"
+  stub_status=0
+  ETTUN_TEST_PORT_PROBE_ERROR="$stub_error" ETTUN_TEST_LSOF_EXIT=0 \
+    "$bin/lsof" -nP -iTCP -Fn >/dev/null 2>&1 || stub_status=$?
+  _assert_exit "lsof stub: full table with EXIT=0 and no TABLE exits 99" 99 \
+    "$stub_status"
+  _assert_contains "lsof stub: full-table misuse is reported for _run_ettun" \
+    "ETTUN_TEST_LSOF_EXIT=0 needs ETTUN_TEST_LSOF_TABLE" \
+    "$(cat "$stub_error" 2>/dev/null)"
 }
 
 echo ""
 echo "=== ettun socket-table snapshot without ss ==="
 
 _snapshot_static_checks
+_snapshot_unit_checks
 if [[ -n "$real_perl" ]]; then
   _snapshot_cases
 else

@@ -48,8 +48,11 @@ load measurements.
   hidden `off` switch, a skipped first attempt, a reverse-only start, a
   failing `ss`, a missing `lsof`, and one case with the system `lsof` and a
   `::1`-only listener that only the parsed table can see. The bind-probe
-  cases run again on that PATH, and static checks pin the snapshot's single
-  sources and lifetime.
+  cases run again on that PATH. Static checks pin the snapshot's single
+  sources, its callers, and its lifetime; a unit check runs ettun's own
+  snapshot functions in a scratch Bash to show that a failed parse leaves
+  the snapshot unready; and direct calls pin the `lsof` stub's exit-99
+  contract.
   Cases that run real listeners on generated ports retry with a fresh launch
   when the supervisor's own collision marker shows host traffic took a port,
   and the losing-transport cases retry with fresh ports when the stub reports

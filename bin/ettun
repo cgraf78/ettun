@@ -485,7 +485,11 @@ port_has_owner() {
   fi
 
   if command -v lsof >/dev/null 2>&1; then
-    read_lsof_endpoints < <(lsof -nP -iTCP:"$port" -Fn 2>/dev/null)
+    # lsof_endpoints is scratch that every reader refills first. A failed
+    # redirection skips the parse, so it must not reach the match: no owner
+    # is visible, as when this loop itself could not read.
+    read_lsof_endpoints < <(lsof -nP -iTCP:"$port" -Fn 2>/dev/null) ||
+      return 1
     endpoints_own_port "$port" ${lsof_endpoints[@]+"${lsof_endpoints[@]}"}
     return
   fi
@@ -508,6 +512,10 @@ read_lsof_endpoints() {
     line=${line#n}
     lsof_endpoints+=("${line%%->*}")
   done
+  # Callers treat a nonzero status as "the input never arrived" (a failed
+  # redirection skips this function), so any input that did arrive,
+  # including none at all, succeeds.
+  return 0
 }
 
 # Report whether any ENDPOINT, a socket's local side as lsof prints it, is
@@ -642,19 +650,22 @@ port_snapshot_wanted() {
 }
 
 # Take the snapshot when port_snapshot_wanted allows it. lsof's exit status
-# is ignored, as in port_has_owner: it exits nonzero when it cannot read
-# some descriptors yet still lists the rest. Capture first, then parse a
-# here-string: Bash backs a large one (and any one before Bash 5.1) with a
-# temporary file, which read consumes about a line per system call, while
-# reading lsof's pipe costs one per byte, and the full table can run to
-# thousands of lines. The parse buffer is emptied after the copy so the
-# full table does not linger past the clear.
+# is ignored, as in port_has_owner: it does not distinguish nothing listed,
+# a partial view, and failure. Capture first, then parse a here-string:
+# Bash backs a large one (and any one before Bash 5.1) with a temporary
+# file, which read consumes in a few system calls per line, while reading
+# lsof's pipe costs one per byte, and the full table can run to thousands
+# of lines. A here-string that cannot be created (a full /tmp) skips the
+# parse; the snapshot then stays unready, so the per-port checks run rather
+# than an empty table that would report every port free. The parse buffer
+# is emptied after the copy so the full table does not linger past the
+# clear.
 take_port_snapshot() {
   local table
 
   port_snapshot_wanted || return 0
   table=$(lsof -nP -iTCP -Fn 2>/dev/null)
-  read_lsof_endpoints <<<"$table"
+  read_lsof_endpoints <<<"$table" || return 0
   port_snapshot_endpoints=(${lsof_endpoints[@]+"${lsof_endpoints[@]}"})
   lsof_endpoints=()
   port_snapshot_ready=1
@@ -684,7 +695,9 @@ startup_port_has_owner() {
 # proof of a free port. Ask the tables first: on BSD the probe's brief
 # listener could otherwise bind beside, and shadow, a live wildcard listener
 # for that instant. A snapshot predates every bind, so it keeps that order.
-startup_local_port_in_use() {
+# The chooser calls this on every attempt; once the snapshot is cleared it
+# is the plain per-port check that retries use.
+control_port_in_use() {
   startup_port_has_owner "$1" && return 0
   port_bind_refused "$1"
 }
@@ -874,7 +887,7 @@ choose_local_control_port() {
           candidate != relay_port && candidate != control_remote_port &&
           candidate != stop_remote_port &&
           candidate != reverse_transport_port)) &&
-            ! startup_local_port_in_use "$candidate"; then
+            ! control_port_in_use "$candidate"; then
           printf '%s\n' "$candidate"
           return
         fi
@@ -894,7 +907,7 @@ choose_local_control_port() {
         candidate != relay_port && candidate != control_remote_port &&
         candidate != stop_remote_port &&
         candidate != reverse_transport_port)) &&
-          ! startup_local_port_in_use "$candidate"; then
+          ! control_port_in_use "$candidate"; then
         printf '%s\n' "$candidate"
         return
       fi

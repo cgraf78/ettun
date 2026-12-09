@@ -46,14 +46,17 @@ configuration variables, and the adapter protocol.
   hidden test switch) keep the `sleep` fallback.
 - Without `ss`, the local-port check takes one full-table
   `lsof -nP -iTCP -Fn` snapshot, and only that check and the first
-  local-control-port choice read it, through `startup_port_has_owner`. The
-  launcher clears it right after that choice, so retries and the checks
-  after a transport failure probe afresh; the bind probe is never cached,
-  and hosts with `ss` (working or not) never take one.
+  local-control-port choice read it, through `startup_port_has_owner`
+  (called directly and from `control_port_in_use`). The launcher clears it
+  right after that choice, so retries and the checks after a transport
+  failure probe afresh. A parse that never ran (no here-string temporary
+  file) leaves it unready, so the per-port checks run. The bind probe is
+  never cached, and hosts with `ss` (working or not) never take one.
   `ETTUN_INTERNAL_PORT_SNAPSHOT=off` (a hidden test switch, which the
   fixture unsets) keeps the per-port `lsof` checks. `endpoints_own_port` is
   the only owner matcher. Static checks in `ettun-default-test` pin the
-  single full-table argv, the matcher, and the snapshot's lifetime.
+  single full-table argv, the matcher, the lookups' callers, and the
+  snapshot's lifetime.
 - The README names Bash 3.2 as the minimum but says CI does not test it:
   there is no `macos-bash32` job and the macOS leg runs Homebrew Bash. On
   macOS, check with `PATH="/bin:$PATH" test/run`. `/bin/bash test/run` runs
