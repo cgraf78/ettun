@@ -487,9 +487,11 @@ PY
   _assert_exit "$label: free port reaches the transport" 23 "$run_exit"
 
   # A successful 127.0.0.1 bind is not final: a ::1 or wildcard listener seen
-  # only in the socket tables (here, the lsof stub) still owns the port.
+  # only in the socket tables (here, the lsof stub) still owns the port. The
+  # table entry serves the stub's full-table mode on a PATH without ss.
   free_port=$(_free_port)
-  ETTUN_TEST_PATH="$probe_path" ETTUN_TEST_LSOF_EXIT=0 ETTUN_TEST_EXIT=23 \
+  ETTUN_TEST_PATH="$probe_path" ETTUN_TEST_LSOF_EXIT=0 \
+    ETTUN_TEST_LSOF_TABLE="*:$free_port" ETTUN_TEST_EXIT=23 \
     _run_ettun gateway.example "$free_port" service.internal 443
   _assert_exit "$label: successful bind still defers to socket tables" 1 \
     "$run_exit"
@@ -534,7 +536,7 @@ PY
     probe_control=${probe_control%%:*}
     _assert_exit "$label: slotted launch succeeds" 0 "$run_exit"
     if [[ $probe_control =~ ^[0-9]+$ ]] &&
-      ((probe_control >= 49152 && (\
+      ((probe_control >= 49152 && (
       probe_control - 49152) % 819 == probe_slot)); then
       _pass "$label: local control port stays in its remote port slot"
     else
@@ -696,6 +698,26 @@ else
   printf '  SKIP: perl bind probe checks require perl\n'
 fi
 
+# Link into DEST every executable that the colon-separated SOURCE_PATH
+# provides, except the space-separated NAMES, keeping PATH precedence: a
+# name found in an earlier directory wins.
+_mirror_path() {
+  local dest="$1" source_path="$2" excluded=" $3 " mirror_dir mirror_source
+  local -a mirror_dirs mirror_sources=()
+
+  mkdir -p "$dest"
+  IFS=: read -r -a mirror_dirs <<<"$source_path"
+  for mirror_dir in "${mirror_dirs[@]}"; do
+    for mirror_source in "$mirror_dir"/*; do
+      [[ -x "$mirror_source" && ! -d "$mirror_source" ]] || continue
+      [[ $excluded != *" ${mirror_source##*/} "* ]] || continue
+      mirror_sources+=("$mirror_source")
+    done
+  done
+  # One ln call: an existing name keeps its earlier, higher-precedence target.
+  ln -s "${mirror_sources[@]}" "$dest/" 2>/dev/null || true
+}
+
 # Hosts such as Termux and Alpine often lack perl. Mirror the system
 # directories without perl, keep the socket-table stubs, and put the suite's
 # Python first so the python3 fallback probe runs wherever ettun would use it.
@@ -705,17 +727,7 @@ ln -s "$test_python" "$noperl_bin/python3"
 ln -s "$bin/ss" "$noperl_bin/ss"
 ln -s "$bin/lsof" "$noperl_bin/lsof"
 ln -s "$bin/et" "$noperl_bin/et"
-noperl_sources=()
-IFS=: read -r -a noperl_dirs <<<"$test_system_path"
-for noperl_dir in "${noperl_dirs[@]}"; do
-  for noperl_source in "$noperl_dir"/*; do
-    [[ -x "$noperl_source" && ! -d "$noperl_source" ]] || continue
-    [[ ${noperl_source##*/} != perl ]] || continue
-    noperl_sources+=("$noperl_source")
-  done
-done
-# One ln call: an existing name keeps its earlier, higher-precedence target.
-ln -s "${noperl_sources[@]}" "$noperl_bin/" 2>/dev/null || true
+_mirror_path "$noperl_bin" "$test_system_path" perl
 if [[ ${OSTYPE:-} == darwin* ]]; then
   # ettun never runs python3 on macOS, whose python3 may be an installer
   # shim; perl always ships there, so the perl pass above covers the probe.
@@ -724,6 +736,546 @@ elif PATH="$noperl_bin" command -v perl >/dev/null 2>&1; then
   _fail "bind probe [python3]: fixture PATH hides perl"
 else
   _bind_probe_cases python3 "$noperl_bin"
+fi
+
+# Hosts without ss take one full lsof socket-table snapshot at the local-port
+# check and reuse it for the first control-port choice. Mirror the fixture
+# and system directories without ss, keep the lsof stub, and put the real
+# perl first: the stub's full-table mode cannot bind-probe candidates the
+# host already holds, so only the real bind probe protects those cases.
+noss_bin="$tmp/noss-bin"
+_mirror_path "$noss_bin" "$bin:$test_system_path" "ss perl"
+noss_nolsof_bin="$tmp/noss-nolsof-bin"
+_mirror_path "$noss_nolsof_bin" "$bin:$test_system_path" "ss perl lsof"
+snapshot_path="$perl_bin:$noss_bin"
+snapshot_recorder_bin="$tmp/snapshot-recorder-bin"
+_write_recorder "$snapshot_recorder_bin" "$snapshot_path"
+snapshot_record="$tmp/snapshot-record"
+snapshot_modes="$tmp/snapshot-lsof-modes"
+snapshot_owner="$tmp/snapshot-owner"
+
+# Run ettun with the lsof stub's mode log, on snapshot_run_path when set and
+# otherwise on the no-ss PATH behind its exec recorder. SWITCH "off" sets
+# ettun's hidden ETTUN_INTERNAL_PORT_SNAPSHOT=off; "on" leaves it empty.
+_run_snapshot() {
+  local switch=''
+
+  [[ $1 == on ]] || switch=off
+  shift
+  : >"$snapshot_record"
+  : >"$snapshot_modes"
+  ETTUN_TEST_PATH="${snapshot_run_path:-$snapshot_recorder_bin:$snapshot_path}" \
+    ETTUN_TEST_RECORD_LOG="$snapshot_record" \
+    ETTUN_TEST_LSOF_MODE_LOG="$snapshot_modes" \
+    ETTUN_INTERNAL_PORT_SNAPSHOT="$switch" \
+    _run_ettun "$@"
+}
+
+# Print the lsof stub's modes for the last run, in order, space-separated.
+_snapshot_modes() {
+  local mode rest modes=''
+
+  while read -r mode rest; do
+    modes+="${modes:+ }$mode"
+  done <"$snapshot_modes"
+  printf '%s\n' "$modes"
+}
+
+# Succeed when MODES names at least MIN lsof calls, all of them per-port.
+_all_per_port() {
+  local modes="$1" min="$2" mode count=0
+
+  for mode in $modes; do
+    [[ $mode == port ]] || return 1
+    count=$((count + 1))
+  done
+  ((count >= min))
+}
+
+# Print the argv of each lsof the last run's ettun launched, one per line,
+# optionally only after the "PHASE NAME" line.
+_snapshot_lsof_argv() {
+  local args
+
+  while read -r _ _ _ args; do
+    printf '%s\n' "$args"
+  done < <(_recorded_launches "$snapshot_record" lsof "${1:-}")
+}
+
+# Print the control port from the first --tunnel mapping in the ET log.
+_logged_control_port() {
+  local mapping
+
+  mapping=$(sed -n '/^<--tunnel>$/{n;s/^<\(.*\)>$/\1/p;q;}' "$log")
+  mapping=${mapping##*,}
+  printf '%s\n' "${mapping%%:*}"
+}
+
+# Check that the chosen control port is not REJECTED, stays in SLOT, and has
+# the preferred parity. The next candidate is not asserted exactly: the host
+# may hold it, and the real bind probe then moves on again.
+_assert_slot_control() {
+  local label="$1" rejected="$2" slot="$3" control
+
+  control=$(_logged_control_port)
+  if [[ $control =~ ^[0-9]+$ ]] && ((control != rejected &&
+    control >= 49152 && (control - 49152) % 819 == slot &&
+    control % 2 == preferred_parity)); then
+    _pass "$label"
+  else
+    _fail "$label (got '$control', rejected $rejected, slot $slot)"
+  fi
+}
+
+# Every snapshot case also asserts the stub's modes, so it cannot pass on a
+# path it did not intend.
+_snapshot_cases() {
+  local free_port near_port launches modes control slot first skip_local
+  local skip_relay relay mapping real_lsof real_lsof_bin real_lsof_path
+  local holder_file holder_pid holder_port switch label endpoint
+
+  if PATH="$snapshot_path" command -v ss >/dev/null 2>&1; then
+    _fail "snapshot: fixture PATH hides ss"
+  else
+    _pass "snapshot: fixture PATH hides ss"
+  fi
+  _assert_eq "snapshot: fixture PATH runs the lsof stub" "$noss_bin/lsof" \
+    "$(PATH="$snapshot_path" command -v lsof)"
+  _assert_eq "snapshot: fixture PATH runs the real perl" "$perl_bin/perl" \
+    "$(PATH="$snapshot_path" command -v perl)"
+
+  free_port=$(_free_port)
+  ETTUN_TEST_EXIT=23 \
+    _run_snapshot on gateway.example "$free_port" service.internal 443
+  _assert_exit "snapshot: free port reaches the transport" 23 "$run_exit"
+  _assert_eq "snapshot: one full-table lsof serves the start" "full" \
+    "$(_snapshot_modes)"
+  _assert_eq "snapshot: the only lsof launch lists the whole TCP table" \
+    "-nP -iTCP -Fn" "$(_snapshot_lsof_argv)"
+  _assert_eq "snapshot: the transport stub marks its phase" 1 \
+    "$(grep -c '^PHASE transport$' "$snapshot_record")"
+  _assert_eq "snapshot: no lsof once the transport started" "" \
+    "$(_snapshot_lsof_argv transport)"
+  # After an early transport failure ettun bind-probes the local and the
+  # control port again (those checks never read socket tables).
+  _assert_eq "snapshot: checks after a transport failure bind-probe both ports" 2 \
+    "$(_recorded_count "$snapshot_record" perl transport)"
+
+  free_port=$(_free_port)
+  ETTUN_TEST_EXIT=23 \
+    _run_snapshot off gateway.example "$free_port" service.internal 443
+  _assert_exit "snapshot off: free port reaches the transport" 23 "$run_exit"
+  modes=$(_snapshot_modes)
+  if _all_per_port "$modes" 2; then
+    _pass "snapshot off: the local and control checks each run lsof"
+  else
+    _fail "snapshot off: the local and control checks each run lsof (modes '$modes')"
+  fi
+  launches=$(_snapshot_lsof_argv)
+  if [[ -n $launches ]] && ! grep -qv -- '^-nP -iTCP:[0-9]* -Fn$' <<<"$launches"; then
+    _pass "snapshot off: every lsof launch is per port"
+  else
+    _fail "snapshot off: every lsof launch is per port (got '$launches')"
+  fi
+
+  # A socket the table lists on the local port refuses the start before any
+  # bind probe runs, whether it is a ::1 or a wildcard listener.
+  for endpoint in "[::1]:" "*:"; do
+    free_port=$(_free_port)
+    ETTUN_TEST_LSOF_TABLE="$endpoint$free_port" ETTUN_TEST_EXIT=23 \
+      _run_snapshot on gateway.example "$free_port" service.internal 443
+    label="snapshot: ${endpoint%:} listener on the local port"
+    _assert_exit "$label is rejected" 1 "$run_exit"
+    _assert_contains "$label suggests an existing tunnel" \
+      "may already be running" "$(<"$stderr")"
+    _assert_file_content "$label is rejected before transport" "" "$log"
+    _assert_eq "$label is read from the snapshot" \
+      "full $endpoint$free_port" "$(<"$snapshot_modes")"
+    _assert_eq "$label launches no perl" 0 \
+      "$(_recorded_count "$snapshot_record" perl)"
+  done
+
+  # An established connection that owns the local port as its source port
+  # owns it; a connection that only reaches PORT remotely does not. Each
+  # pair runs in the same mode, so the remote-only answer is not vacuous.
+  for switch in on off; do
+    label="snapshot $switch:"
+    free_port=$(_free_port)
+    ETTUN_TEST_LSOF_ESTABLISHED_PORT="$free_port" ETTUN_TEST_EXIT=23 \
+      _run_snapshot "$switch" gateway.example "$free_port" service.internal 443
+    _assert_exit "$label established local source port is rejected" 1 \
+      "$run_exit"
+    _assert_file_content "$label established local source port is rejected before transport" \
+      "" "$log"
+    if [[ $switch == on ]]; then
+      _assert_eq "$label the table held the established connection" \
+        "full 127.0.0.1:$free_port->127.0.0.1:443" "$(<"$snapshot_modes")"
+    else
+      _assert_eq "$label the established port was queried" \
+        "port $free_port" "$(<"$snapshot_modes")"
+    fi
+    free_port=$(_free_port)
+    ETTUN_TEST_LSOF_REMOTE_PORT="$free_port" ETTUN_TEST_EXIT=23 \
+      _run_snapshot "$switch" gateway.example "$free_port" service.internal 443
+    _assert_exit "$label remote-only match remains available" 23 "$run_exit"
+    if [[ $switch == on ]]; then
+      _assert_contains "$label the table held the remote-only connection" \
+        "full 127.0.0.1:54321->127.0.0.1:$free_port" "$(<"$snapshot_modes")"
+    else
+      _assert_contains "$label the remote-only port was queried" \
+        "port $free_port" "$(<"$snapshot_modes")"
+    fi
+  done
+
+  # The unfiltered table also lists ports that merely end or start with the
+  # local port's digits; neither may count. A port below 5536 keeps both
+  # near misses valid port numbers.
+  near_port=5471
+  if _local_port_available "$near_port"; then
+    ETTUN_TEST_LSOF_TABLE="127.0.0.1:1$near_port [::1]:${near_port}0" \
+      ETTUN_TEST_EXIT=23 \
+      _run_snapshot on gateway.example "$near_port" service.internal 443
+    _assert_exit "snapshot: near-miss ports do not own the local port" 23 \
+      "$run_exit"
+    _assert_eq "snapshot: the table held both near misses" \
+      "full 127.0.0.1:1$near_port [::1]:${near_port}0" "$(<"$snapshot_modes")"
+  else
+    printf '  SKIP: snapshot: near-miss case needs localhost:%s free\n' \
+      "$near_port"
+  fi
+
+  # A socket the table lists on the first control candidate moves the choice
+  # on, on the snapshot path without a second lsof. For a slot of the
+  # preferred parity the first candidate is palette four (see the bind-probe
+  # slot case).
+  slot=$((650 + preferred_parity))
+  first=$((49152 + 4 * 819 + slot))
+  printf '%s\n' "$first" >"$snapshot_owner"
+  for switch in on off; do
+    free_port=$(_free_port)
+    ETTUN_REMOTE_PORT_SLOT_V1=$slot ETTUN_TEST_LSOF_OWNER_FILE="$snapshot_owner" \
+      ETTUN_TEST_EXIT=23 \
+      _run_snapshot "$switch" gateway.example "$free_port" service.internal 443
+    _assert_exit "snapshot $switch: owned first control candidate still starts" \
+      23 "$run_exit"
+    _assert_slot_control "snapshot $switch: owned first control candidate is skipped" \
+      "$first" "$slot"
+    modes=$(_snapshot_modes)
+    if [[ $switch == on ]]; then
+      _assert_eq "snapshot on: the control choice reads the snapshot" "full" \
+        "$modes"
+    elif _all_per_port "$modes" 3; then
+      _pass "snapshot off: each control candidate runs lsof"
+    else
+      _fail "snapshot off: each control candidate runs lsof (modes '$modes')"
+    fi
+  done
+
+  # When attempt 0's relay port is the requested local port, attempt 0 is
+  # skipped before it chooses a control port; attempt 1 makes the first
+  # choice and still reads the snapshot. Its candidates start after its own
+  # remote tuple (palettes four to seven), at palette eight.
+  slot=$((660 + preferred_parity))
+  skip_local=$((49152 + slot))
+  skip_relay=$((49152 + 4 * 819 + slot))
+  first=$((49152 + 8 * 819 + slot))
+  if _local_port_available "$skip_local"; then
+    printf '%s\n' "$first" >"$snapshot_owner"
+    ETTUN_REMOTE_PORT_SLOT_V1=$slot ETTUN_TEST_LSOF_OWNER_FILE="$snapshot_owner" \
+      ETTUN_TEST_EXIT=23 \
+      _run_snapshot on gateway.example "$skip_local" service.internal 443
+    mapping=$(sed -n '/^<--tunnel>$/{n;s/^<\(.*\)>$/\1/p;q;}' "$log")
+    relay=${mapping#*:}
+    relay=${relay%%,*}
+    _assert_exit "snapshot: skipped attempt 0 still starts" 23 "$run_exit"
+    _assert_eq "snapshot: skipped attempt 0 starts with attempt 1's relay" \
+      "$skip_relay" "$relay"
+    _assert_eq "snapshot: attempt 1's first choice reads the snapshot" "full" \
+      "$(_snapshot_modes)"
+    _assert_slot_control "snapshot: attempt 1 skips its owned first candidate" \
+      "$first" "$slot"
+  else
+    printf '  SKIP: snapshot: skipped-attempt case needs localhost:%s free\n' \
+      "$skip_local"
+  fi
+
+  # A collision retry chooses its control port with fresh per-port checks:
+  # the snapshot was dropped after the first choice.
+  free_port=$(_free_port)
+  ETTUN_TEST_COLLISIONS=1 ETTUN_TEST_EXIT=23 \
+    _run_snapshot on gateway.example "$free_port" service.internal 443
+  _assert_exit "snapshot: collision retry reaches the transport again" 23 \
+    "$run_exit"
+  _assert_eq "snapshot: collision retry reinvokes the transport once" 2 \
+    "$(grep -c '^et$' "$log")"
+  launches=$(_snapshot_lsof_argv transport)
+  if [[ -n $launches ]] && ! grep -qv -- '^-nP -iTCP:[0-9]* -Fn$' <<<"$launches"; then
+    _pass "snapshot: collision retry probes control candidates afresh"
+  else
+    _fail "snapshot: collision retry probes control candidates afresh (got '$launches')"
+  fi
+  _assert_eq "snapshot: collision retry starts from one snapshot" "full" \
+    "$(_snapshot_modes | cut -d' ' -f1)"
+
+  # A reverse-only start has no local-port check, so it takes no snapshot.
+  ETTUN_TEST_EXIT=23 \
+    _run_snapshot on gateway.example --reverse 22023 127.0.0.1 22
+  _assert_exit "snapshot: reverse-only start reaches the transport" 23 \
+    "$run_exit"
+  modes=$(_snapshot_modes)
+  if _all_per_port "$modes" 1; then
+    _pass "snapshot: reverse-only start takes no snapshot"
+  else
+    _fail "snapshot: reverse-only start takes no snapshot (modes '$modes')"
+  fi
+
+  # A failing ss still means "a host with ss": no snapshot, as before.
+  free_port=$(_free_port)
+  snapshot_run_path="$perl_bin:$bin:$test_system_path" ETTUN_TEST_EXIT=23 \
+    _run_snapshot on gateway.example "$free_port" service.internal 443
+  _assert_exit "snapshot: failing ss reaches the transport" 23 "$run_exit"
+  modes=$(_snapshot_modes)
+  if _all_per_port "$modes" 2; then
+    _pass "snapshot: a host with a failing ss takes no snapshot"
+  else
+    _fail "snapshot: a host with a failing ss takes no snapshot (modes '$modes')"
+  fi
+
+  # Without lsof either, there is no table to snapshot. This is a smoke
+  # case: an empty snapshot would give the same answers, so the gate's lsof
+  # half is pinned by a static check instead.
+  if PATH="$perl_bin:$noss_nolsof_bin" command -v lsof >/dev/null 2>&1; then
+    _fail "snapshot: fixture PATH hides lsof"
+  else
+    _pass "snapshot: fixture PATH hides lsof"
+    free_port=$(_free_port)
+    snapshot_run_path="$perl_bin:$noss_nolsof_bin" ETTUN_TEST_EXIT=23 \
+      _run_snapshot on gateway.example "$free_port" service.internal 443
+    _assert_exit "snapshot: no ss and no lsof reaches the transport" 23 \
+      "$run_exit"
+    _assert_eq "snapshot: no ss and no lsof runs no lsof" "" "$(_snapshot_modes)"
+  fi
+
+  # Real lsof: only a ::1 listener, which the 127.0.0.1 bind probe and
+  # connect check cannot see, so only the parsed socket table can reject
+  # the local port. This is the one check of real full-table output (and,
+  # with stock macOS Bash, of its parse under Bash 3.2).
+  real_lsof=$(PATH=/usr/sbin:/usr/bin:/bin:/usr/local/sbin:/usr/local/bin \
+    type -P lsof) || real_lsof=''
+  if [[ -z $real_lsof ]]; then
+    printf '  SKIP: snapshot: real lsof case requires lsof\n'
+  elif ! _ipv6_loopback_available; then
+    printf '  SKIP: snapshot: real lsof case requires IPv6 loopback\n'
+  else
+    real_lsof_bin="$tmp/real-lsof-bin"
+    mkdir -p "$real_lsof_bin"
+    ln -sf "$real_lsof" "$real_lsof_bin/lsof"
+    real_lsof_path="$perl_bin:$real_lsof_bin:$noss_nolsof_bin"
+    _assert_eq "snapshot: real lsof PATH runs the system lsof" \
+      "$real_lsof_bin/lsof" "$(PATH="$real_lsof_path" command -v lsof)"
+    # Behind a recorder, so the verdict provably came from the table.
+    _write_recorder "$tmp/real-lsof-recorder-bin" "$real_lsof_path"
+    holder_file="$tmp/snapshot-ipv6-holder"
+    rm -f "$holder_file"
+    "$test_python" - "$holder_file" <<'PY' &
+import os
+import socket
+import sys
+import time
+
+holder = socket.socket(socket.AF_INET6)
+holder.bind(("::1", 0))
+holder.listen(1)
+with open(sys.argv[1], "w", encoding="utf-8") as output:
+    output.write(f"{holder.getsockname()[1]}\n")
+# Killed by the case; the backstop only bounds an aborted run.
+time.sleep(3 * float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20")))
+PY
+    holder_pid=$!
+    if _wait_for_file "$holder_file"; then
+      read -r holder_port <"$holder_file"
+      if _local_port_available "$holder_port"; then
+        snapshot_run_path="$tmp/real-lsof-recorder-bin:$real_lsof_path" \
+          ETTUN_TEST_EXIT=23 \
+          _run_snapshot on gateway.example "$holder_port" service.internal 443
+        _assert_exit "snapshot: real lsof table finds a ::1-only listener" 1 \
+          "$run_exit"
+        _assert_file_content "snapshot: real lsof ::1 listener rejected before transport" \
+          "" "$log"
+        _assert_eq "snapshot: real lsof ran once, for the whole table" \
+          "-nP -iTCP -Fn" "$(_snapshot_lsof_argv)"
+        _assert_eq "snapshot: real lsof ::1 listener launches no perl" 0 \
+          "$(_recorded_count "$snapshot_record" perl)"
+      else
+        printf '  SKIP: snapshot: 127.0.0.1:%s is held, so the ::1 case would not discriminate\n' \
+          "$holder_port"
+      fi
+    else
+      _fail "snapshot: holder binds a ::1 listener"
+    fi
+    kill "$holder_pid" 2>/dev/null || true
+    wait "$holder_pid" 2>/dev/null || true
+  fi
+
+  # The bind-probe cases again on the no-ss PATH: their verdicts must not
+  # change when the startup checks read a snapshot.
+  ETTUN_TEST_LSOF_MODE_LOG="$snapshot_modes"
+  export ETTUN_TEST_LSOF_MODE_LOG
+  : >"$snapshot_modes"
+  _bind_probe_cases "perl, no ss" "$snapshot_path"
+  unset ETTUN_TEST_LSOF_MODE_LOG
+  _assert_contains "bind probe [perl, no ss]: the cases ran on the snapshot path" \
+    "full" "$(_snapshot_modes)"
+}
+
+# Static checks on the snapshot's single sources and its lifetime. Print
+# the lines of bin/ettun that match REGEX outside the space-separated
+# function NAMES, other than the "|"-separated whole LINES.
+_lines_outside_functions() {
+  awk -v names=" $1 " -v pattern="$2" -v allowed="${3:-}" '
+    /^[a-z_]+\(\) \{$/ {
+      name = $1
+      sub(/\(\)$/, "", name)
+      fn = name
+    }
+    $0 ~ pattern && index(names, " " fn " ") == 0 &&
+      index("|" allowed "|", "|" $0 "|") == 0 { print NR ": " $0 }
+    /^}$/ { fn = "" }
+  ' "$SCRIPT"
+}
+
+# Print the body of the bin/ettun function NAME.
+_function_body() {
+  awk -v name="$1" '
+    $0 == name "() {" { inside = 1; next }
+    inside && /^}$/ { exit }
+    inside { print }
+  ' "$SCRIPT"
+}
+
+_snapshot_static_checks() {
+  local init_line take_line choose_line clear_line run_line
+
+  _assert_eq "snapshot static: one full-table lsof argv" 1 \
+    "$(grep -c -- 'lsof -nP -iTCP -Fn' "$SCRIPT")"
+  _assert_eq "snapshot static: the port patterns live in one function" 1 \
+    "$(grep -c '\*":\$port"' "$SCRIPT")"
+  _assert_eq "snapshot static: the port patterns live in endpoints_own_port" "" \
+    "$(_lines_outside_functions endpoints_own_port '":[$]port|[(]LISTEN[)]')"
+  # Only the setup, take, clear, and the one startup lookup touch the
+  # snapshot; anything else would be a second reader.
+  _assert_eq "snapshot static: only startup_port_has_owner reads the snapshot" "" \
+    "$(_lines_outside_functions \
+      "take_port_snapshot clear_port_snapshot startup_port_has_owner" \
+      'port_snapshot_(ready|endpoints)' \
+      'port_snapshot_endpoints=()|port_snapshot_ready=0')"
+  _assert_eq "snapshot static: the gate requires no ss and an lsof" \
+    "2" "$(_function_body port_snapshot_wanted |
+      grep -cE '! command -v ss |^ +command -v lsof ')"
+  _assert_eq "snapshot static: one choose_local_control_port call" 1 \
+    "$(grep -c '[$](choose_local_control_port' "$SCRIPT")"
+  init_line=$(grep -n '^port_snapshot_ready=0$' "$SCRIPT" | cut -d: -f1)
+  take_line=$(grep -n '^  take_port_snapshot$' "$SCRIPT" | cut -d: -f1)
+  choose_line=$(grep -n '[$](choose_local_control_port' "$SCRIPT" | cut -d: -f1)
+  clear_line=$(grep -n '^  clear_port_snapshot$' "$SCRIPT" | cut -d: -f1)
+  run_line=$(grep -n '^  run_transport ' "$SCRIPT" | cut -d: -f1)
+  if [[ -n $init_line && -n $take_line && -n $choose_line && -n $clear_line &&
+    -n $run_line ]] && grep -q '^port_snapshot_endpoints=()$' "$SCRIPT" &&
+    ((init_line < take_line && take_line < choose_line &&
+    choose_line < clear_line && clear_line < run_line)); then
+    _pass "snapshot static: set at top level, taken, then cleared after the first choice before any transport"
+  else
+    _fail "snapshot static: set at top level, taken, then cleared after the first choice before any transport (lines '$init_line' '$take_line' '$choose_line' '$clear_line' '$run_line')"
+  fi
+  _assert_eq "snapshot static: no startup lookup after the clear" "" \
+    "$(awk -v from="$clear_line" \
+      'NR > from && /startup_port_has_owner|control_port_in_use/ { print NR ": " $0 }' \
+      "$SCRIPT")"
+  # Caller allowlists: a lookup called from any other function (one
+  # defined above the clear, say) would also read a held snapshot.
+  _assert_eq "snapshot static: only the local check and control_port_in_use call startup_port_has_owner" "" \
+    "$(_lines_outside_functions "startup_port_has_owner control_port_in_use" \
+      'startup_port_has_owner' '  if startup_port_has_owner "$local_port"; then')"
+  _assert_eq "snapshot static: only choose_local_control_port calls control_port_in_use" "" \
+    "$(_lines_outside_functions "control_port_in_use choose_local_control_port" \
+      'control_port_in_use')"
+  _assert_eq "snapshot static: both lookups have their callers" "1 2" \
+    "$(grep -c '^  if startup_port_has_owner "$local_port"; then$' "$SCRIPT") $(
+      _function_body choose_local_control_port | grep -c 'control_port_in_use'
+    )"
+  _assert_eq "snapshot static: the fixture unsets the hidden switch" 1 \
+    "$(grep -c '^unset .*ETTUN_INTERNAL_PORT_SNAPSHOT' \
+      "$ETTUN_TEST_ROOT/test/ettun-fixture.sh")"
+}
+
+# Run bin/ettun's own take_port_snapshot and read_lsof_endpoints in a
+# scratch Bash, with lsof and the gate stubbed. With PARSE "fail" the parse
+# stands in for a here-string that cannot be created (a full /tmp), which
+# skips the function with status 1. Print take_port_snapshot's status, the
+# ready flag, the snapshot size, and read_lsof_endpoints' status on empty
+# input.
+_snapshot_parse_unit() {
+  local definitions name
+
+  definitions=$(
+    for name in read_lsof_endpoints take_port_snapshot; do
+      printf '%s() {\n%s\n}\n' "$name" "$(_function_body "$name")"
+    done
+  )
+  "$real_bash" -c '
+    set -u
+    eval "$1"
+    port_snapshot_wanted() { return 0; }
+    lsof() { printf "p1\nf3\nn*:%s\n" 5000; }
+    empty_status=0
+    read_lsof_endpoints <<<"" || empty_status=$?
+    [[ $2 != fail ]] || read_lsof_endpoints() { return 1; }
+    port_snapshot_endpoints=() port_snapshot_ready=0 lsof_endpoints=()
+    take_status=0
+    take_port_snapshot || take_status=$?
+    printf "%s %s %s %s\n" "$take_status" "$port_snapshot_ready" \
+      "${#port_snapshot_endpoints[@]}" "$empty_status"
+  ' _ "$definitions" "$1"
+}
+
+_snapshot_unit_checks() {
+  local stub_status stub_output stub_error
+
+  _assert_eq "snapshot unit: a parsed table is ready" "0 1 1 0" \
+    "$(_snapshot_parse_unit ok)"
+  _assert_eq "snapshot unit: a failed parse leaves the snapshot unready" \
+    "0 0 0 0" "$(_snapshot_parse_unit fail)"
+
+  # The lsof stub's contract: an argv shape ettun does not use, or "every
+  # queried port is owned" in full-table mode, exits 99 with a message, on
+  # stderr or in ETTUN_TEST_PORT_PROBE_ERROR when that is set.
+  stub_status=0
+  stub_output=$(env -u ETTUN_TEST_PORT_PROBE_ERROR "$bin/lsof" -iTCP:5 2>&1) ||
+    stub_status=$?
+  _assert_exit "lsof stub: an unknown argv exits 99" 99 "$stub_status"
+  _assert_contains "lsof stub: an unknown argv names itself" \
+    "unexpected argv: -iTCP:5" "$stub_output"
+  stub_error="$tmp/lsof-stub-error"
+  rm -f "$stub_error"
+  stub_status=0
+  ETTUN_TEST_PORT_PROBE_ERROR="$stub_error" ETTUN_TEST_LSOF_EXIT=0 \
+    "$bin/lsof" -nP -iTCP -Fn >/dev/null 2>&1 || stub_status=$?
+  _assert_exit "lsof stub: full table with EXIT=0 and no TABLE exits 99" 99 \
+    "$stub_status"
+  _assert_contains "lsof stub: full-table misuse is reported for _run_ettun" \
+    "ETTUN_TEST_LSOF_EXIT=0 needs ETTUN_TEST_LSOF_TABLE" \
+    "$(cat "$stub_error" 2>/dev/null)"
+}
+
+echo ""
+echo "=== ettun socket-table snapshot without ss ==="
+
+_snapshot_static_checks
+_snapshot_unit_checks
+if [[ -n "$real_perl" ]]; then
+  _snapshot_cases
+else
+  printf '  SKIP: socket-table snapshot checks require perl\n'
 fi
 
 _ncat_supports_ettun() {
@@ -1462,7 +2014,7 @@ mixed_relay_port=$(sed -n 's/^ettun_relay_port=//p' <<<"$mixed_remote")
 mixed_reverse_port=$(sed -n 's/^ettun_reverse_port=//p' <<<"$mixed_remote")
 remote_state="$remote_cache/ettun/$mixed_key"
 remote_owner="$remote_state/owner"
-rm -f "$remote_data_dir"/*
+rm -f "${remote_data_dir:?}"/*
 _start_remote_supervisor "$mixed_remote" "$mixed_control" "$mixed_stop"
 mixed_supervisor_pid=$remote_pid
 _wait_for_file "$remote_owner" ||
@@ -1511,7 +2063,7 @@ rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
 # A fixed reverse port cannot be retried under a different number. Prove that
 # its bind failure is fatal and that the already-started local relay is still
 # reclaimed.
-rm -f "$remote_data_dir"/*
+rm -f "${remote_data_dir:?}"/*
 mixed_collision_local_ready="$tmp/mixed-collision-local-ready"
 mixed_collision_local_pid=
 rm -f "$mixed_collision_local_ready"
@@ -1569,7 +2121,7 @@ reverse_only_key=$(sed -n 's/^ettun_key=//p' <<<"$reverse_only_remote")
 reverse_only_token=$(sed -n 's/^ettun_token=//p' <<<"$reverse_only_remote")
 remote_state="$remote_cache/ettun/$reverse_only_key"
 remote_owner="$remote_state/owner"
-rm -f "$remote_data_dir"/*
+rm -f "${remote_data_dir:?}"/*
 _start_remote_supervisor "$reverse_only_remote" \
   "$reverse_only_control" "$reverse_only_stop"
 reverse_only_pid=$remote_pid

@@ -28,7 +28,7 @@ STOP_PORT_OFFSET=4096
 REVERSE_PORT_OFFSET=2048
 MAX_RELAY_ATTEMPTS=5
 REMOTE_PORT_ROLE_COUNT=4
-REMOTE_PORT_SLOT_COUNT=$((RELAY_PORT_SPAN / (\
+REMOTE_PORT_SLOT_COUNT=$((RELAY_PORT_SPAN / (
   MAX_RELAY_ATTEMPTS * REMOTE_PORT_ROLE_COUNT)))
 MAX_HANDOFF_RESUMES=8
 FOREGROUND_GATE_TIMEOUT=10
@@ -463,7 +463,7 @@ except OSError as error:
 # This sees owners a successful 127.0.0.1 bind cannot rule out: a ::1
 # listener, or on BSD a wildcard one, still answers localhost:PORT.
 port_has_owner() {
-  local port="$1" endpoint connections
+  local port="$1" connections
 
   # ss answers from the kernel socket table in milliseconds, while lsof walks
   # every readable process fd and takes seconds on a busy host; a start probes
@@ -485,22 +485,56 @@ port_has_owner() {
   fi
 
   if command -v lsof >/dev/null 2>&1; then
-    # lsof -iTCP:PORT matches PORT on either endpoint. Inspect only the local
-    # side (before ->), or an unrelated connection to a remote service using
-    # PORT would falsely make the requested local port look occupied.
-    while IFS= read -r endpoint; do
-      [[ "$endpoint" == n* ]] || continue
-      endpoint=${endpoint#n}
-      endpoint=${endpoint%%->*}
-      case "$endpoint" in
-        *":$port" | *":$port (LISTEN)")
-          return 0
-          ;;
-      esac
-    done < <(lsof -nP -iTCP:"$port" -Fn 2>/dev/null)
-    return 1
+    # lsof_endpoints is scratch that every reader refills first. A failed
+    # redirection skips the parse, so it must not reach the match: no owner
+    # is visible, as when this loop itself could not read.
+    read_lsof_endpoints < <(lsof -nP -iTCP:"$port" -Fn 2>/dev/null) ||
+      return 1
+    endpoints_own_port "$port" ${lsof_endpoints[@]+"${lsof_endpoints[@]}"}
+    return
   fi
 
+  return 1
+}
+
+# Collect the local side of each socket in `lsof -Fn` output on stdin into
+# the lsof_endpoints array, in order. lsof -iTCP:PORT matches PORT on either
+# endpoint, and the full table lists every connection, so keep only the part
+# before "->": an unrelated connection to a remote service using PORT must
+# not make the local port look occupied. Name lines start with "n"; the
+# process and descriptor lines (p, f) are skipped.
+read_lsof_endpoints() {
+  local line
+
+  lsof_endpoints=()
+  while IFS= read -r line; do
+    [[ "$line" == n* ]] || continue
+    line=${line#n}
+    lsof_endpoints+=("${line%%->*}")
+  done
+  # Callers treat a nonzero status as "the input never arrived" (a failed
+  # redirection skips this function), so any input that did arrive,
+  # including none at all, succeeds.
+  return 0
+}
+
+# Report whether any ENDPOINT, a socket's local side as lsof prints it, is
+# bound to PORT. lsof -n brackets IPv6 addresses ([::1]:P), so only the
+# final ":P" can match, and the leading ":" keeps a port ending in P, such
+# as 1P, from matching. This is the only definition of the match: the
+# per-port lsof check and the startup snapshot both call it. One call scans
+# a whole list, so a lookup in a large snapshot is one function call.
+endpoints_own_port() {
+  local port="$1" endpoint
+  shift
+
+  for endpoint in "$@"; do
+    case "$endpoint" in
+      *":$port" | *":$port (LISTEN)")
+        return 0
+        ;;
+    esac
+  done
   return 1
 }
 
@@ -579,12 +613,92 @@ port_has_listener() {
   port_accepts "$port"
 }
 
-# A port is in use when a process owns a socket on it or the transport's bind
-# would be refused; a successful bind alone is not proof of a free port. Ask
-# the tables first: on BSD the probe's brief listener could otherwise bind
-# beside, and shadow, a live wildcard listener for that instant.
-local_port_in_use() {
-  port_has_owner "$1" && return 0
+# Startup socket-table snapshot, for hosts without ss. lsof walks every
+# readable process descriptor, which can take a second or more on a host
+# that vets each exec, and a start used to run it twice: for the requested
+# local port and again for the first control-port candidate. Without ss, the
+# local-port check instead lists the whole TCP table once, and the first
+# control-port choice reuses that list; nothing else reads it, and it is
+# emptied as soon as that choice returns. The bind probe stays per port and
+# fresh. For any port, the full table holds the same owners as
+# `lsof -iTCP:PORT` at that instant: the port form is only a filter, and the
+# matcher looks at the local side alone.
+#
+# The snapshot can be arbitrarily old by the time the chooser reads it: the
+# adapter's capability query, client_id, and mktemp run in between, and the
+# query has no time bound. A new 127.0.0.1 listener or an outgoing
+# TIME-WAIT on a candidate is still caught by the fresh bind probe. A ::1 or
+# wildcard listener, or an established connection's source port, that
+# appears on the candidate after the snapshot is not: on BSD the transport's
+# 127.0.0.1 bind succeeds beside a wildcard listener, so no re-probe runs.
+# That is the same residual as the per-port check's own window (its lsof to
+# the transport's bind), only wider. It is accepted, not guarded: candidates
+# are spread across 49152-65535 (fixed per slot under a provider), so a new
+# socket on that exact port in the gap is unlikely. A stale "in use" only
+# moves the choice to the next candidate. Hosts with ss, working or not,
+# never take a snapshot. ETTUN_INTERNAL_PORT_SNAPSHOT=off is an undocumented
+# test hook that keeps the per-port lsof checks. These globals are set here
+# unconditionally, so the environment cannot seed a snapshot.
+port_snapshot_endpoints=()
+port_snapshot_ready=0
+lsof_endpoints=()
+
+port_snapshot_wanted() {
+  [[ ${ETTUN_INTERNAL_PORT_SNAPSHOT:-} != off ]] &&
+    ! command -v ss >/dev/null 2>&1 &&
+    command -v lsof >/dev/null 2>&1
+}
+
+# Take the snapshot when port_snapshot_wanted allows it. lsof's exit status
+# is ignored, as in port_has_owner: it does not distinguish nothing listed,
+# a partial view, and failure. Capture first, then parse a here-string:
+# Bash backs a large one (and any one before Bash 5.1) with a temporary
+# file, which read consumes in a few system calls per line, while reading
+# lsof's pipe costs one per byte, and the full table can run to thousands
+# of lines. A here-string that cannot be created (a full /tmp) skips the
+# parse; the snapshot then stays unready, so the per-port checks run rather
+# than an empty table that would report every port free. The parse buffer
+# is emptied after the copy so the full table does not linger past the
+# clear.
+take_port_snapshot() {
+  local table
+
+  port_snapshot_wanted || return 0
+  table=$(lsof -nP -iTCP -Fn 2>/dev/null)
+  read_lsof_endpoints <<<"$table" || return 0
+  port_snapshot_endpoints=(${lsof_endpoints[@]+"${lsof_endpoints[@]}"})
+  lsof_endpoints=()
+  port_snapshot_ready=1
+}
+
+clear_port_snapshot() {
+  port_snapshot_endpoints=()
+  port_snapshot_ready=0
+}
+
+# The startup checks' view of the socket tables: the snapshot while one is
+# held, otherwise port_has_owner. A lookup scans the whole snapshot in one
+# call; on a busy host with ~10k sockets that costs tens of milliseconds per
+# candidate (up to about 0.1 s on Bash 3.2), and the first candidate is
+# normally free.
+startup_port_has_owner() {
+  if ((port_snapshot_ready == 1)); then
+    endpoints_own_port "$1" \
+      ${port_snapshot_endpoints[@]+"${port_snapshot_endpoints[@]}"}
+    return
+  fi
+  port_has_owner "$1"
+}
+
+# A control-port candidate is in use when a process owns a socket on it or
+# the transport's bind would be refused; a successful bind alone is not
+# proof of a free port. Ask the tables first: on BSD the probe's brief
+# listener could otherwise bind beside, and shadow, a live wildcard listener
+# for that instant. A snapshot predates every bind, so it keeps that order.
+# The chooser calls this on every attempt; once the snapshot is cleared it
+# is the plain per-port check that retries use.
+control_port_in_use() {
+  startup_port_has_owner "$1" && return 0
   port_bind_refused "$1"
 }
 
@@ -763,17 +877,17 @@ choose_local_control_port() {
       # palettes. Stay inside that slot locally as well, so concurrent legs
       # cannot race before either control listener has bound.
       for ((probe = 0; probe < MAX_RELAY_ATTEMPTS * REMOTE_PORT_ROLE_COUNT; probe++)); do
-        palette_index=$(((attempt * REMOTE_PORT_ROLE_COUNT + probe) % (\
+        palette_index=$(((attempt * REMOTE_PORT_ROLE_COUNT + probe) % (
           MAX_RELAY_ATTEMPTS * REMOTE_PORT_ROLE_COUNT)))
-        candidate=$((RELAY_PORT_MIN + palette_index * REMOTE_PORT_SLOT_COUNT + \
+        candidate=$((RELAY_PORT_MIN + palette_index * REMOTE_PORT_SLOT_COUNT +
           slot))
         ((candidate % 2 == parity)) || continue
-        if ((candidate != local_port && candidate != target_port && \
-          candidate != reverse_port && candidate != reverse_target_port && \
-          candidate != relay_port && candidate != control_remote_port && \
-          candidate != stop_remote_port && \
+        if ((candidate != local_port && candidate != target_port &&
+          candidate != reverse_port && candidate != reverse_target_port &&
+          candidate != relay_port && candidate != control_remote_port &&
+          candidate != stop_remote_port &&
           candidate != reverse_transport_port)) &&
-            ! local_port_in_use "$candidate"; then
+            ! control_port_in_use "$candidate"; then
           printf '%s\n' "$candidate"
           return
         fi
@@ -785,15 +899,15 @@ choose_local_control_port() {
     # deterministic-but-spread sequence while excluding every fixed endpoint
     # and current remote role; a collision retry changes the sequence again.
     for ((probe = 0; probe < 64; probe++)); do
-      candidate=$((RELAY_PORT_MIN + (\
+      candidate=$((RELAY_PORT_MIN + (
         seed + attempt * RELAY_PORT_STRIDE + probe * 3571) % RELAY_PORT_SPAN))
       ((candidate % 2 == parity)) || continue
-      if ((candidate != local_port && candidate != target_port && \
-        candidate != reverse_port && candidate != reverse_target_port && \
-        candidate != relay_port && candidate != control_remote_port && \
-        candidate != stop_remote_port && \
+      if ((candidate != local_port && candidate != target_port &&
+        candidate != reverse_port && candidate != reverse_target_port &&
+        candidate != relay_port && candidate != control_remote_port &&
+        candidate != stop_remote_port &&
         candidate != reverse_transport_port)) &&
-          ! local_port_in_use "$candidate"; then
+          ! control_port_in_use "$candidate"; then
         printf '%s\n' "$candidate"
         return
       fi
@@ -2283,6 +2397,7 @@ run_transport() {
 # ignored so grep -q stopping early cannot fail the pipeline under pipefail.
 log_has_line() {
   local line="$1" log="$2"
+  # shellcheck disable=SC2337 # tr's status is ignored, so the race is moot.
   { LC_ALL=C tr '\r' '\n' <"$log" || :; } | grep -Fxq -- "$line"
 }
 
@@ -2398,7 +2513,10 @@ if [[ -n "${ETTUN_TRANSPORT:-}" && $jump_host_set -eq 1 ]]; then
   die_usage "--jump-host requires stock ET"
 fi
 if ((local_enabled == 1)); then
-  if port_has_owner "$local_port"; then
+  # Without ss, list the socket table once here; the first control-port
+  # choice below reuses it (see take_port_snapshot).
+  take_port_snapshot
+  if startup_port_has_owner "$local_port"; then
     printf 'ettun: localhost:%s is already in use; this tunnel may already be running.\n' \
       "$local_port" >&2
     exit 1
@@ -2485,45 +2603,52 @@ fi
 for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++)); do
   if [[ -n $remote_port_slot ]]; then
     palette_index=$((attempt * REMOTE_PORT_ROLE_COUNT))
-    relay_port=$((RELAY_PORT_MIN + \
+    relay_port=$((RELAY_PORT_MIN +
       palette_index * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
-    control_remote_port=$((RELAY_PORT_MIN + (\
+    control_remote_port=$((RELAY_PORT_MIN + (
       palette_index + 1) * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
-    stop_remote_port=$((RELAY_PORT_MIN + (\
+    stop_remote_port=$((RELAY_PORT_MIN + (
       palette_index + 2) * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
-    reverse_transport_port=$((RELAY_PORT_MIN + (\
+    reverse_transport_port=$((RELAY_PORT_MIN + (
       palette_index + 3) * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
   else
     relay_index=$(((port_seed + attempt * RELAY_PORT_STRIDE) % RELAY_PORT_SPAN))
     relay_port=$((RELAY_PORT_MIN + relay_index))
-    control_remote_port=$((RELAY_PORT_MIN + (\
+    control_remote_port=$((RELAY_PORT_MIN + (
       relay_index + CONTROL_PORT_OFFSET) % RELAY_PORT_SPAN))
-    stop_remote_port=$((RELAY_PORT_MIN + (\
+    stop_remote_port=$((RELAY_PORT_MIN + (
       relay_index + STOP_PORT_OFFSET) % RELAY_PORT_SPAN))
-    reverse_transport_port=$((RELAY_PORT_MIN + (\
+    reverse_transport_port=$((RELAY_PORT_MIN + (
       relay_index + REVERSE_PORT_OFFSET) % RELAY_PORT_SPAN))
   fi
   # Generated listeners exist in both endpoint namespaces. Avoid every fixed
   # route endpoint even when a service is not listening yet, so a tunnel cannot
   # preempt it and make a later service start fail.
-  if ((local_enabled == 1 && (\
-    local_port == relay_port || local_port == control_remote_port || \
-    local_port == stop_remote_port || local_port == reverse_transport_port || \
-    target_port == relay_port || target_port == control_remote_port || \
-    target_port == stop_remote_port || \
+  if ((local_enabled == 1 && (
+    local_port == relay_port || local_port == control_remote_port ||
+    local_port == stop_remote_port || local_port == reverse_transport_port ||
+    target_port == relay_port || target_port == control_remote_port ||
+    target_port == stop_remote_port ||
     target_port == reverse_transport_port))) ||
-      ((reverse_enabled == 1 && (\
-      reverse_port == relay_port || reverse_port == control_remote_port || \
-      reverse_port == stop_remote_port || \
-      reverse_port == reverse_transport_port || \
-      reverse_target_port == relay_port || \
-      reverse_target_port == control_remote_port || \
-      reverse_target_port == stop_remote_port || \
+      ((reverse_enabled == 1 && (
+      reverse_port == relay_port || reverse_port == control_remote_port ||
+      reverse_port == stop_remote_port ||
+      reverse_port == reverse_transport_port ||
+      reverse_target_port == relay_port ||
+      reverse_target_port == control_remote_port ||
+      reverse_target_port == stop_remote_port ||
       reverse_target_port == reverse_transport_port))); then
     continue
   fi
+  choose_status=0
   control_local_port=$(choose_local_control_port \
-    "$port_seed" "$attempt" "$remote_port_slot") || exit 1
+    "$port_seed" "$attempt" "$remote_port_slot") || choose_status=$?
+  # Only the first choice may use the startup snapshot. Drop it here, after
+  # whichever attempt made that choice (attempt 0 can be skipped above) and
+  # whatever its outcome, so retries and the checks after a transport
+  # failure probe afresh.
+  clear_port_snapshot
+  ((choose_status == 0)) || exit 1
   stop_token=$(random_hex) || {
     printf 'ettun: could not generate a stop token\n' >&2
     exit 1
