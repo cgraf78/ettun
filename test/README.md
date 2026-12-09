@@ -14,11 +14,22 @@ load measurements.
 - `ettun-collision-test` covers retry classification, transport failures,
   provider-assigned port palettes, single-invocation adapters, client identity,
   validation, signal forwarding, stop latency before and after attachment,
-  parent death, and process-tree cleanup.
+  parent death, and process-tree cleanup. The stop-latency and parent-death
+  cases run with ettun's builtin naps and again with its `sleep` fallback
+  (`ETTUN_INTERNAL_NAP=sleep`). The attached and pre-attachment stop cases
+  in its local-launch section, and the unanswered pre-attachment stop, put
+  the fixture's exec recorder on ettun's PATH and check which recorded tools
+  the local side still launches per phase. The rest of that section checks
+  how fast the control helper retries a listener that closes every
+  connection, that the adapter never inherits the nap FIFO, and, statically,
+  that nothing in `bin/ettun` writes to it.
 - `ettun-custom-test` covers the legacy and capability-negotiated adapter
   contracts, worker status publication, pseudo-terminal authentication,
   Ctrl-C/Ctrl-Z behavior, and the foreground handoff between launcher and
-  adapter.
+  adapter. The Ctrl-C at a credential prompt and the second Ctrl-C during a
+  graceful stop run in both nap modes, the latter with the exec recorder;
+  the gate Ctrl-Z cases force the `sleep` fallback, since only an external
+  sleep can be stopped there.
 - `ettun-default-test` characterizes the ET argv contract, generated bootstrap
   (including how each installed shell family parses the typed command inside
   and outside tmux) and remote supervisor, private remote state, authenticated
@@ -43,7 +54,11 @@ load measurements.
   Its `perl` stub keeps most cases on the stubbed socket-table checks so
   fixed fixture ports do not depend on the host's real sockets. Its
   stretched `sleep` turns any one-second poll left on a stop path into a
-  failure rather than a lucky pass. When a
+  failure rather than a lucky pass. Its exec recorder wraps common tools,
+  logs each launch with the launching process's role (`ettun` for the
+  launcher or its control helper, `worker`, or `other`) to
+  `ETTUN_TEST_RECORD_LOG`, and runs the real tool; a case appends `PHASE`
+  lines to split the log. When a
   caller starts a suite with SIGINT and SIGQUIT ignored, as a script's
   `suite &` does, the fixture re-executes it with default dispositions so
   the terminal Ctrl-C cases stay meaningful.

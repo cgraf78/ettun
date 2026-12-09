@@ -35,6 +35,15 @@ configuration variables, and the adapter protocol.
   reverse routes. Keep all of these compatible. fwdports' stock-ET gate
   also pins the exact ET argv shape that `bin/ettun` builds, so a change to
   that argv needs a matching fwdports gate change landed first.
+- On Bash 5 the local side waits with builtin naps: a timed read on fd 6,
+  which the launcher opens on a private `nap.fifo` in its runtime directory.
+  Nothing may write to fd 6 or that FIFO (a static check in
+  `ettun-collision-test` enforces it). The adapter never inherits it, so on
+  that path a caller's own fd 6 does not reach the adapter either. The
+  launcher opens it after starting an attempt's tee drains, but a retry
+  starts its drains while the previous attempt's fd 6 is still open, so
+  they close it explicitly. Older Bashes and `ETTUN_INTERNAL_NAP=sleep` (a
+  hidden test switch) keep the `sleep` fallback.
 - The README names Bash 3.2 as the minimum but says CI does not test it:
   there is no `macos-bash32` job and the macOS leg runs Homebrew Bash. On
   macOS, check with `PATH="/bin:$PATH" test/run`. `/bin/bash test/run` runs

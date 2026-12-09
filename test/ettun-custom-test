@@ -311,7 +311,9 @@ _write_stub "$gate_bin/ps" \
 # Park the worker's first gate-loop sleep so Ctrl-Z deterministically lands
 # while the worker is waiting on an external child, the state in which a
 # stopped foreground child used to wedge it. Only the Ctrl-Z case puts this on
-# PATH. BSD ps truncates args to 79 columns without -ww.
+# PATH, and it forces ettun's sleep fallback (ETTUN_INTERNAL_NAP=sleep): a
+# builtin nap starts no child that Ctrl-Z could stop. BSD ps truncates args
+# to 79 columns without -ww.
 _write_stub "$gate_sleep_bin/sleep" \
   "real_ps=$real_ps_q" \
   "real_sleep=$(printf '%q' "$(command -v sleep)")" \
@@ -482,6 +484,7 @@ def run_case(port, cancel=False, startup_mode="", suspend=False, resume=False):
         if suspend:
             environment.update(
                 {
+                    "ETTUN_INTERNAL_NAP": "sleep",
                     "PATH": f"{gate_sleep_bin}:{environment['PATH']}",
                     "ETTUN_TEST_WORKER_SLEEP_HELD": sleep_held,
                     "ETTUN_TEST_WORKER_SLEEP_RELEASE": sleep_release,
@@ -1024,24 +1027,29 @@ _assert_exit "interactive transport: ignores Ctrl-Z and reads authentication fro
 # Cancel at the credential prompt before remote control attachment. This proves
 # Ctrl-C is handled by the existing worker once, returns 130, and is not mistaken
 # for a collision that would launch a second authentication attempt.
-interactive_cancel_count="$tmp/interactive-cancel.count"
-interactive_cancel_runtime="$tmp/interactive-cancel-runtime"
-interactive_cancel_exit=0
-: >"$interactive_cancel_count"
-mkdir -p "$interactive_cancel_runtime"
-rm -f "$interactive_transport_pid_file"
-PATH="$bin:$test_extended_system_path" \
-  TMPDIR="$interactive_cancel_runtime" \
-  HOME="$test_home" \
-  XDG_STATE_HOME="$test_home/state" \
-  ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-  ETTUN_TEST_TRANSPORT_PID="$interactive_transport_pid_file" \
-  ETTUN_TEST_TRANSPORT_COUNT="$interactive_cancel_count" \
-  ETTUN_TEST_AUTH_RESULT="$interactive_auth_result" \
-  ETTUN_TEST_AUTH_STATE="$interactive_auth_state" \
-  ETTUN_TRANSPORT="$bin/interactive-transport" \
-  "$test_python" - "$BASH" "$SCRIPT" "$interactive_transport_pid_file" \
-  "$interactive_cancel_runtime" <<'PY' ||
+# Run with builtin naps and with the sleep fallback: the worker gate and the
+# helper's foreground probe wait differently in each.
+for nap_mode in "${nap_modes[@]}"; do
+  _nap_mode "$nap_mode"
+  interactive_cancel_count="$tmp/interactive-cancel-$nap_mode.count"
+  interactive_cancel_runtime="$tmp/interactive-cancel-runtime-$nap_mode"
+  interactive_cancel_exit=0
+  : >"$interactive_cancel_count"
+  mkdir -p "$interactive_cancel_runtime"
+  rm -f "$interactive_transport_pid_file"
+  PATH="$bin:$test_extended_system_path" \
+    TMPDIR="$interactive_cancel_runtime" \
+    ETTUN_INTERNAL_NAP="$nap_env" \
+    HOME="$test_home" \
+    XDG_STATE_HOME="$test_home/state" \
+    ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    ETTUN_TEST_TRANSPORT_PID="$interactive_transport_pid_file" \
+    ETTUN_TEST_TRANSPORT_COUNT="$interactive_cancel_count" \
+    ETTUN_TEST_AUTH_RESULT="$interactive_auth_result" \
+    ETTUN_TEST_AUTH_STATE="$interactive_auth_state" \
+    ETTUN_TRANSPORT="$bin/interactive-transport" \
+    "$test_python" - "$BASH" "$SCRIPT" "$interactive_transport_pid_file" \
+    "$interactive_cancel_runtime" <<'PY' ||
 \
 import fcntl
 import os
@@ -1213,11 +1221,12 @@ if not success:
     sys.stderr.buffer.write(output)
 sys.exit(0 if success else 1)
 PY
-  interactive_cancel_exit=$?
-_assert_exit "interactive authentication: Ctrl-C returns the conventional status" \
-  0 "$interactive_cancel_exit"
-_assert_eq "interactive authentication: Ctrl-C is not retried as a collision" \
-  "1" "$(wc -l <"$interactive_cancel_count" | tr -d ' ')"
+    interactive_cancel_exit=$?
+  _assert_exit "interactive authentication$nap_label: Ctrl-C returns the conventional status" \
+    0 "$interactive_cancel_exit"
+  _assert_eq "interactive authentication$nap_label: Ctrl-C is not retried as a collision" \
+    "1" "$(wc -l <"$interactive_cancel_count" | tr -d ' ')"
+done
 
 # Drive the hardest handoff ordering: the adapter repeatedly stops during attach,
 # Ctrl-Z must leave the launcher and its process group runnable, and a subsequent
@@ -1709,33 +1718,44 @@ _assert_exit "interactive handoff: late transport Ctrl-C returns status 130" \
 # terminal's foreground process group: the second Ctrl-C then only ended the
 # sleep and the launcher waited on. Prove the launcher keeps the terminal for
 # the whole graceful wait and that the second Ctrl-C forces exit 130.
-force_stop_transport_pid="$tmp/force-stop-transport.pid"
-force_stop_auth_result="$tmp/force-stop-auth.result"
-force_stop_control_token="$tmp/force-stop-control.token"
-force_stop_control_eof="$tmp/force-stop-control.eof"
-force_stop_control_held="$tmp/force-stop-control.held"
-force_stop_control_resumed="$tmp/force-stop-control.resumed"
-force_stop_control_ready="$tmp/force-stop-control.ready"
-force_stop_runtime_root="$tmp/force-stop-runtime"
-mkdir -p "$force_stop_runtime_root"
-force_stop_exit=0
-PATH="$bin:$test_extended_system_path" \
-  TMPDIR="$force_stop_runtime_root" \
-  HOME="$test_home" \
-  XDG_STATE_HOME="$test_home/state" \
-  ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-  ETTUN_TEST_TRANSPORT_PID="$force_stop_transport_pid" \
-  ETTUN_TEST_AUTH_RESULT="$force_stop_auth_result" \
-  ETTUN_TEST_CONTROL_TOKEN="$force_stop_control_token" \
-  ETTUN_TEST_CONTROL_EOF="$force_stop_control_eof" \
-  ETTUN_TEST_CONTROL_HELD="$force_stop_control_held" \
-  ETTUN_TEST_CONTROL_RESUMED="$force_stop_control_resumed" \
-  ETTUN_TEST_CONTROL_READY="$force_stop_control_ready" \
-  ETTUN_TEST_LINGER_AFTER_EOF=1 \
-  ETTUN_TRANSPORT="$bin/interactive-attached-transport" \
-  "$test_python" - "$BASH" "$SCRIPT" "$force_stop_transport_pid" \
-  "$force_stop_auth_result" "$force_stop_control_held" \
-  "$force_stop_control_eof" <<'PY' || force_stop_exit=$?
+# Run with builtin naps and with the sleep fallback: the second Ctrl-C lands
+# while the first one's graceful stop waits, which is a builtin read in one
+# mode and a background sleep in the other.
+for nap_mode in "${nap_modes[@]}"; do
+  _nap_mode "$nap_mode"
+  force_stop_transport_pid="$tmp/force-stop-transport-$nap_mode.pid"
+  force_stop_auth_result="$tmp/force-stop-auth-$nap_mode.result"
+  force_stop_control_token="$tmp/force-stop-control-$nap_mode.token"
+  force_stop_control_eof="$tmp/force-stop-control-$nap_mode.eof"
+  force_stop_control_held="$tmp/force-stop-control-$nap_mode.held"
+  force_stop_control_resumed="$tmp/force-stop-control-$nap_mode.resumed"
+  force_stop_control_ready="$tmp/force-stop-control-$nap_mode.ready"
+  force_stop_runtime_root="$tmp/force-stop-runtime-$nap_mode"
+  force_stop_record="$tmp/force-stop-launches-$nap_mode"
+  force_stop_launcher_pid="$tmp/force-stop-launcher-$nap_mode.pid"
+  : >"$force_stop_record"
+  mkdir -p "$force_stop_runtime_root"
+  force_stop_exit=0
+  PATH="$recorder_bin:$bin:$test_extended_system_path" \
+    TMPDIR="$force_stop_runtime_root" \
+    ETTUN_INTERNAL_NAP="$nap_env" \
+    ETTUN_TEST_RECORD_LOG="$force_stop_record" \
+    ETTUN_TEST_LAUNCHER_PID_FILE="$force_stop_launcher_pid" \
+    HOME="$test_home" \
+    XDG_STATE_HOME="$test_home/state" \
+    ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    ETTUN_TEST_TRANSPORT_PID="$force_stop_transport_pid" \
+    ETTUN_TEST_AUTH_RESULT="$force_stop_auth_result" \
+    ETTUN_TEST_CONTROL_TOKEN="$force_stop_control_token" \
+    ETTUN_TEST_CONTROL_EOF="$force_stop_control_eof" \
+    ETTUN_TEST_CONTROL_HELD="$force_stop_control_held" \
+    ETTUN_TEST_CONTROL_RESUMED="$force_stop_control_resumed" \
+    ETTUN_TEST_CONTROL_READY="$force_stop_control_ready" \
+    ETTUN_TEST_LINGER_AFTER_EOF=1 \
+    ETTUN_TRANSPORT="$bin/interactive-attached-transport" \
+    "$test_python" - "$BASH" "$SCRIPT" "$force_stop_transport_pid" \
+    "$force_stop_auth_result" "$force_stop_control_held" \
+    "$force_stop_control_eof" <<'PY' || force_stop_exit=$?
 import fcntl
 import os
 import pty
@@ -1760,6 +1780,8 @@ if child == 0:
     os.close(slave)
     os.execv(bash, ["bash", script, "gateway.example", "10457", "service.internal", "443"])
 
+with open(os.environ["ETTUN_TEST_LAUNCHER_PID_FILE"], "w", encoding="utf-8") as pid_output:
+    pid_output.write(f"{child}\n")
 os.close(slave)
 output = b""
 
@@ -1791,6 +1813,10 @@ try:
         os.write(master, b"test-passcode\n")
         sent = True
     if sent and wait_for(lambda: os.path.exists(held_file)):
+        # Mark the exec record: no ettun process may launch sleep from here
+        # on when it waits with builtin naps.
+        with open(os.environ["ETTUN_TEST_RECORD_LOG"], "a", encoding="utf-8") as record:
+            record.write("PHASE stop\n")
         os.write(master, b"\x03")
         first_sent = True
     if first_sent and wait_for(lambda: os.path.exists(eof_file)):
@@ -1873,8 +1899,35 @@ if not success:
     sys.stderr.buffer.write(output)
 sys.exit(0 if success else 1)
 PY
-_assert_exit "graceful stop: a second Ctrl-C forces exit while ET lingers" \
-  0 "$force_stop_exit"
+  _assert_exit "graceful stop$nap_label: a second Ctrl-C forces exit while ET lingers" \
+    0 "$force_stop_exit"
+  if compgen -G "$force_stop_runtime_root/ettun.*" >/dev/null; then
+    _fail "graceful stop$nap_label: a forced stop removes the runtime directory"
+  else
+    _pass "graceful stop$nap_label: a forced stop removes the runtime directory"
+  fi
+  # With builtin naps, neither the worker's gate nor the helper's polls launch
+  # sleep. The launcher's own job-control pauses keep launcher_sleep (a
+  # re-foreground after a stop is timing-dependent), so only its children are
+  # excused, by parent PID, and only until the first Ctrl-C: from then on the
+  # launcher waits in stop_transport's naps, which the second Ctrl-C
+  # interrupts. This case runs ettun with the suite's own Bash.
+  if [[ $nap_mode == builtin ]] && ((BASH_VERSINFO[0] >= 5)); then
+    _assert_eq "graceful stop: the recorder sees ettun's own launches" 1 \
+      "$(($(_recorded_role_count "$force_stop_record" ettun) > 0))"
+    _assert_eq "graceful stop: no ettun process launches sleep after Ctrl-C" "" \
+      "$(_recorded_launches "$force_stop_record" sleep stop)"
+    force_stop_launcher=
+    read -r force_stop_launcher <"$force_stop_launcher_pid" 2>/dev/null || true
+    force_stop_sleeps=$(_recorded_launches "$force_stop_record" sleep |
+      while read -r sleep_ppid sleep_role _; do
+        [[ $sleep_role == ettun && $sleep_ppid == "$force_stop_launcher" ]] ||
+          printf '%s %s\n' "$sleep_ppid" "$sleep_role"
+      done)
+    _assert_eq "graceful stop: the worker and helper launch no sleep" "" \
+      "$force_stop_sleeps"
+  fi
+done
 
 echo ""
 

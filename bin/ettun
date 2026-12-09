@@ -42,6 +42,109 @@ REMOTE_COMMAND_MAX_BYTES=3072
 # the typed command.
 ET_TERMINAL_PATH='env NO_TMUX=1 etterminal'
 
+# Builtin timed waits. Every process launch can cost a noticeable fraction of
+# a second on hosts that vet each exec, and the local polls used to launch a
+# `sleep` per round. Bash 5 can wait with `read -t` instead: on a private FIFO
+# that nothing ever writes, a read always ends by timing out, without a child
+# process. The launcher opens runtime_dir/nap.fifo read-write on fd 6, which
+# never blocks the open and keeps a writer present so the read cannot see
+# EOF; the helper subshell and the worker inherit that descriptor, and
+# neither the tee drains nor the transport adapter ever receive it. Nothing
+# may write to fd 6 or nap.fifo: data there would end a wait early, and nap
+# would then fall back to a full-length sleep. ettun_role selects that
+# fallback. The helper is a subshell whose $$ is the launcher's, and Bash 3.2
+# has no BASHPID, so each role sets this explicitly.
+ettun_role=launcher
+nap_enabled=0
+# Centiseconds of nap time since a polling loop last ran its ps zombie check.
+zombie_check_cs=0
+
+# Enable builtin naps when this process's fd 6 really times out a fractional
+# read. Bash 4 already parses fractional timeouts, but CI covers only Bash 5,
+# and the probe proves timeouts rather than signal behaviour, so older Bashes
+# keep the sleep fallback. ETTUN_INTERNAL_NAP=sleep is an undocumented test
+# hook that forces the fallback.
+nap_wanted() {
+  [[ ${ETTUN_INTERNAL_NAP:-} != sleep ]] && ((BASH_VERSINFO[0] >= 5))
+}
+
+nap_probe() {
+  local probe_status=0
+
+  nap_enabled=0
+  nap_wanted || return 0
+  read -r -t 0.01 -u 6 _ 2>/dev/null || probe_status=$?
+  ((probe_status <= 128)) || nap_enabled=1
+  return 0
+}
+
+# Pause for SECONDS (a decimal) and always succeed. A trapped signal runs its
+# trap promptly but does not end the builtin wait early, which every caller
+# tolerates. A read that ends any other way (fd gone, EOF, data, a rejected
+# timeout) disables naps for this process and pauses with the fallback
+# instead, so a nap is never shorter than requested. The launcher never uses
+# a plain `sleep`: see launcher_sleep. The helper's fallback closes fd 9 so an
+# orphaned sleep cannot hold the control stream open after the helper dies.
+# No `IFS=` prefix: a trap that runs inside the read would inherit it.
+nap() {
+  local nap_status=0
+
+  if ((nap_enabled == 1)); then
+    read -r -t "$1" -u 6 _ 2>/dev/null || nap_status=$?
+    ((nap_status <= 128)) || return 0
+    nap_enabled=0
+  fi
+  case $ettun_role in
+    launcher) launcher_sleep "$1" ;;
+    helper) sleep "$1" 9>&- ;;
+    *) sleep "$1" ;;
+  esac
+  return 0
+}
+
+# Discard the timer of a timed `read` that a trap abandoned. A trap that exits
+# from inside `read -t` (a nap, or stop_transport's control reads) leaves that
+# read's timeout armed: Bash 5.1 keeps its SIGALRM pending, and later Bashes
+# keep a deadline they check between commands. When it expires during the
+# EXIT trap, Bash jumps back into the abandoned read's stack frame and aborts
+# instead of finishing cleanup. A fresh timed read that returns normally
+# replaces that timer and clears it; /dev/null makes it return at once.
+clear_read_timeout() {
+  read -r -t 1 _ </dev/null 2>/dev/null || :
+}
+
+# Succeed while PID is live and not a zombie. kill -0 runs every call. A
+# polling loop passes the centiseconds it naps per round; with builtin naps the
+# ps zombie check then runs only about every half second of nap time, since a
+# zombie is a rare, transient state that Bash's own reaping usually hides.
+# One-shot decisions and the sleep fallback check every call, as before.
+process_is_live() {
+  local pid="$1" round_cs="${2:-0}" state
+
+  kill -0 "$pid" 2>/dev/null || return 1
+  if ((nap_enabled == 1 && round_cs > 0)); then
+    zombie_check_cs=$((zombie_check_cs + round_cs))
+    ((zombie_check_cs >= 50)) || return 0
+    zombie_check_cs=0
+  fi
+  state=$(ps -o stat= -p "$pid" 2>/dev/null || true)
+  [[ "$state" != Z* ]]
+}
+
+# Remove only the named paths that exist. On a fresh runtime directory this
+# skips an `rm` launch; a retry still removes every leftover, FIFOs included.
+remove_existing() {
+  local path
+  local -a present=()
+
+  for path in "$@"; do
+    if [[ -e "$path" || -L "$path" ]]; then
+      present+=("$path")
+    fi
+  done
+  ((${#present[@]} == 0)) || rm -f "${present[@]}"
+}
+
 # The launcher starts this internal mode as its own job. The worker is the
 # stable process-group leader seen by Bash job control; the adapter runs below
 # it so all descendants share one terminal and one cleanup boundary.
@@ -51,6 +154,7 @@ run_transport_worker() {
   local worker_jump_host="$5" worker_via_host="$6" worker_tunnel_spec="$7"
   local worker_reverse_tunnel_spec="$8" worker_remote_command="$9"
   local worker_launcher_pid="${10}" child_pid child_status=0 retry_status=0
+  local worker_nap_fd=0
   local worker_status_file="$worker_runtime_dir/transport.status"
   local worker_status_tmp="$worker_status_file.tmp"
   local recorded_status=""
@@ -75,6 +179,19 @@ run_transport_worker() {
   # Bash startup and a later foreground-probe failure masks the cancellation.
   : >"$worker_runtime_dir/transport.ready" || return 1
 
+  # The worker inherits the launcher's nap descriptor rather than opening its
+  # own. The launcher publishes nap.on only after its own probe passed, so a
+  # descriptor 6 that ettun's caller happened to leave open is never read.
+  # Only the terminal gate below naps, so a run without a terminal skips the
+  # probe; either way the adapter must not inherit the FIFO.
+  ettun_role=worker
+  if [[ -e "$worker_runtime_dir/nap.on" ]]; then
+    worker_nap_fd=1
+    if ((worker_terminal_handoff == 1)) && [[ -p /dev/fd/6 ]]; then
+      nap_probe
+    fi
+  fi
+
   if ((worker_terminal_handoff == 1)); then
     # Do not start an interactive adapter in the background. Reads from the
     # controlling terminal would otherwise stop it with TTIN before the
@@ -91,13 +208,13 @@ run_transport_worker() {
         printf 'ettun: timed out handing the terminal to the transport\n' >&2
         return 1
       fi
-      sleep 0.01
+      nap 0.01
     done
     [[ ! -e "$worker_runtime_dir/control.stop" ]] || return 130
     kill -0 "$worker_launcher_pid" 2>/dev/null || return 130
   fi
 
-  rm -f "$worker_status_file" "$worker_status_tmp"
+  remove_existing "$worker_status_file" "$worker_status_tmp"
   # An adapter may restore SIGTSTP to its default while asking for credentials,
   # stopping this entire process group even though the launcher ignores Ctrl-Z.
   # Before control attachment no other process can safely resume that group, so
@@ -121,6 +238,8 @@ run_transport_worker() {
     kill -0 "$worker_launcher_pid" 2>/dev/null || exit 130
     trap - INT
     trap - TSTP
+    # The adapter, and ET below it, must never hold the nap FIFO.
+    ((worker_nap_fd == 0)) || exec 6>&-
     set +e
     if [[ -n "$worker_transport_path" ]]; then
       if [[ -n "$worker_reverse_tunnel_spec" ]]; then
@@ -185,7 +304,8 @@ run_transport_worker() {
       child_status="$recorded_status"
     fi
   fi
-  rm -f "$worker_status_file" "$worker_status_tmp"
+  # The launcher's cleanup_local removes both status names with the runtime
+  # directory, and a retry's worker clears them before its adapter runs.
   if [[ -e "$worker_runtime_dir/transport.interrupted" ]] &&
     kill -0 "$child_pid" 2>/dev/null; then
     wait "$child_pid" || child_status=$?
@@ -483,9 +603,12 @@ open_control_stream() {
   { exec 9<>"/dev/tcp/::1/$control_local_port"; } 2>/dev/null
 }
 
+# 128 bits from the kernel CSPRNG. od stays even where Bash has $SRANDOM; the
+# spacing od adds is stripped by expansion rather than a second launch.
 random_hex() {
   local value
-  value=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n') || return 1
+  value=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null) || return 1
+  value=${value//[[:space:]]/}
   [[ "$value" =~ ^[0-9a-f]{32}$ ]] || return 1
   printf '%s\n' "$value"
 }
@@ -503,6 +626,13 @@ sha256_text() {
   if command -v sha256sum >/dev/null 2>&1; then
     digest=$(printf '%s' "$value" | sha256sum) || return 1
     digest=${digest%% *}
+  elif [[ ${OSTYPE:-} == darwin* ]] && command -v openssl >/dev/null 2>&1 &&
+    digest=$(printf '%s' "$value" | openssl dgst -sha256 2>/dev/null) &&
+    digest=${digest##* } && [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+    # macOS shasum is a Perl script, so each call also starts an interpreter;
+    # its native openssl answers the same digest. Any surprise in openssl's
+    # output falls through to shasum below rather than failing the launch.
+    :
   elif command -v shasum >/dev/null 2>&1; then
     digest=$(printf '%s' "$value" | shasum -a 256) || return 1
     digest=${digest%% *}
@@ -537,7 +667,7 @@ client_id() {
   state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/ettun"
   state_file="$state_dir/client-id"
   umask 077
-  mkdir -p "$state_dir" || return 1
+  [[ -d "$state_dir" ]] || mkdir -p "$state_dir" || return 1
   chmod 700 "$state_dir" || return 1
 
   if [[ ! -e "$state_file" ]]; then
@@ -587,6 +717,8 @@ client_id() {
           trap - EXIT
           break
         fi
+        # Not a nap: this runs before the runtime directory (and its nap
+        # FIFO) exists, and only contended first runs on Android get here.
         sleep 0.1
       done
       if ((publish_status != 0)); then
@@ -685,8 +817,13 @@ build_remote_script() {
   # This here-document becomes a standalone /bin/sh supervisor on VIA. It must
   # stay POSIX-shell compatible because personal servers need only etserver and
   # standard Unix tools, not the local Bash implementation or an SSH wrapper.
-  # Its main phases are annotated in the generated script below.
-  cat <<EOF
+  # Its main phases are annotated in the generated script below. Reading the
+  # here-document into remote_script avoids a `cat` launch and a command
+  # substitution; dropping its one final newline reproduces exactly what
+  # `$(cat <<EOF ...)` captured. read returns 1 at the end of input because no
+  # NUL delimiter follows.
+  remote_script=''
+  IFS= read -r -d '' remote_script <<EOF || :
 # Per-attempt identity and private state paths. The random token authenticates
 # every local control action; the stable key identifies the logical tunnel.
 ettun_key=$key
@@ -1367,21 +1504,24 @@ done
 fail_stopped_data_relay
 exit 75
 EOF
+  remote_script=${remote_script%$'\n'}
 }
 
 build_remote_payload() {
-  local script payload token="$4"
+  local payload token="$4" line_breaks=$'\r\n'
 
   # Compressing keeps the supervisor below practical ET command-input limits.
   # The token stays outside the base64 body so the bootstrap can reject a
   # cross-attempt payload before decoding or executing anything.
-  script=$(build_remote_script "$@") || return 1
+  build_remote_script "$@"
+  [[ -n "$remote_script" ]] || return 1
   payload=$(
-    printf '%s' "$script" |
+    printf '%s' "$remote_script" |
       gzip -c |
-      base64 |
-      tr -d '\r\n'
+      base64
   ) || return 1
+  # base64 wraps its output; the wire form is one line.
+  payload=${payload//[$line_breaks]/}
   [[ "$payload" =~ ^[A-Za-z0-9+/=]+$ ]] || return 1
 
   printf 'ETTUN_PAYLOAD:%s:%s\n' "$token" "$payload"
@@ -1470,25 +1610,29 @@ install_stop_traps() {
   trap 'stop_transport 143' TERM
 }
 
+# Polling loops pass their per-round nap in centiseconds (see process_is_live).
 transport_is_running() {
-  local state
-
-  kill -0 "$transport_pid" 2>/dev/null || return 1
-  state=$(ps -o stat= -p "$transport_pid" 2>/dev/null || true)
-  [[ "$state" != Z* ]]
+  process_is_live "$transport_pid" "${1:-0}"
 }
 
+# Set job_spec to the jobspec of PID, or to empty when it has none.
 job_for_pid() {
+  local listing job pid
+
   # Bash fg/bg operate on jobspecs, not arbitrary PIDs. Capture the jobspec while
-  # monitor mode is enabled instead of assuming a stable %1 ordering.
-  jobs -l | awk -v pid="$1" '
-    $2 == pid {
-      job = $1
-      gsub(/[^0-9]/, "", job)
-      print "%" job
-      exit
-    }
-  '
+  # monitor mode is enabled instead of assuming a stable %1 ordering. `jobs -l`
+  # prints "[N]+ PID state command"; a pipeline's later members get their own
+  # lines whose second field is "|". A command substitution still reports this
+  # shell's jobs and needs no awk launch.
+  job_spec=''
+  listing=$(jobs -l)
+  while read -r job pid _; do
+    if [[ "$pid" == "$1" ]]; then
+      job=${job//[!0-9]/}
+      [[ -z "$job" ]] || job_spec="%$job"
+      return 0
+    fi
+  done <<<"$listing"
 }
 
 stop_control_helper_now() {
@@ -1511,7 +1655,8 @@ stop_control_helper_now() {
 # would receive the user's (or fwdports') Ctrl-C instead of the launcher's
 # trap; that second Ctrl-C would only end the sleep and never force a stop.
 # Waiting on a background sleep keeps the launcher in the foreground, and a
-# trapped signal interrupts the wait immediately.
+# trapped signal interrupts the wait immediately. This is nap's launcher
+# fallback, and run_transport's job-control loops call it directly; see there.
 launcher_sleep() {
   sleep "$1" &
   wait "$!" 2>/dev/null || true
@@ -1523,6 +1668,12 @@ force_stop() {
   local status="$1"
 
   trap '' HUP INT TERM
+  # This trap can interrupt one of stop_transport's timed reads, and it exits.
+  # Those control reads run with an `IFS=` prefix, which stays in effect for
+  # a trap run inside them; kill_transport_tree's field splitting then found
+  # no children and left the adapter running. Restore the default first.
+  IFS=$' \t\n'
+  clear_read_timeout
   if ((signal_status != 0)); then
     status="$signal_status"
   fi
@@ -1539,6 +1690,7 @@ force_stop() {
 # shellcheck disable=SC2329
 stop_transport() {
   local status="$1" wait_count=0 stop_connected=0 stop_deadline=0 hint_at
+  local stop_started=$SECONDS giveup_at
   local control_role stop_marker stopped_marker stop_reply
 
   # Signal traps are reentrant. Once graceful shutdown starts, another Ctrl-C
@@ -1557,10 +1709,16 @@ stop_transport() {
   if ((control_attached == 1)) || [[ -e "$runtime_dir/control.attached" ]]; then
     # After attachment, closing the held control stream is the stop request. Keep
     # a stopped transport group runnable so ET can deliver EOF and the remote
-    # supervisor can reap its relay before the launcher exits. Poll briefly so
-    # the launcher returns as soon as ET exits; the hint still waits ~5 s.
+    # supervisor can reap its relay before the launcher exits. The helper holds
+    # that stream on fd 9 and closes it itself at its next poll of
+    # control.stop (within one 0.1 s nap), the same ordered close the remote
+    # supervisor has always seen; killing the helper instead once left a real
+    # ET session stuck connected. Poll briefly so the launcher returns as soon
+    # as ET exits; the hint still waits ~5 s. Only force_stop, which exits,
+    # can interrupt these naps.
     hint_at=$((SECONDS + 5))
-    while transport_is_running; do
+    zombie_check_cs=0
+    while transport_is_running 10; do
       # A signal can arrive while Bash is handling a stopped transport job.
       # Let the transport consume the control EOF before waiting for its exit.
       kill -CONT -- "-$transport_pid" 2>/dev/null || true
@@ -1568,7 +1726,7 @@ stop_transport() {
         printf 'ettun: waiting for ET cleanup; press Ctrl-C again to force stop\n' >&2
         hint_at=0
       fi
-      launcher_sleep 0.1
+      nap 0.1
     done
     return
   fi
@@ -1583,6 +1741,11 @@ stop_transport() {
     # Require the supervisor's role banner and authenticated acknowledgement.
     # A bootstrap listener is deliberately left empty so its watchdog can reap
     # the remote command after local authentication is cancelled.
+    # Unacknowledged requests stop after 20 polls of 0.25 s, each with its
+    # own attempt, and never within 5 s of the stop's start: SECONDS counts
+    # whole seconds, hence the extra second. Keeping both means neither cheap
+    # polls nor slow attempts over a stalled link can make the wait shorter.
+    giveup_at=$((stop_started + 5 + 1))
     while transport_is_running; do
       if ((stop_connected == 0)) && open_control_stream; then
         control_role=""
@@ -1596,26 +1759,31 @@ stop_transport() {
           fi
         fi
         exec 9>&- 9<&-
-        # The acknowledged request needs no repeat. Keep the wait the 1 s
-        # polls allowed for ET to exit: what remained of 30 of them.
+        # The acknowledged request needs no repeat. Wait for ET to exit until
+        # 30 s after the stop's start, the span the original 30 one-second
+        # polls covered (SECONDS counts whole seconds; one more keeps that
+        # span from ever being shorter), and in any case at least 12 s after
+        # the acknowledgement, the least the earlier counted polls left
+        # after an acknowledgement that came as late as possible.
         if ((stop_connected == 1)); then
-          # SECONDS counts whole seconds; one more keeps the wait from ever
-          # being shorter than the polls it replaces.
-          stop_deadline=$((SECONDS + (30 - wait_count) + 1))
+          stop_deadline=$((stop_started + 30 + 1))
+          ((stop_deadline >= SECONDS + 12)) || stop_deadline=$((SECONDS + 12))
         fi
       fi
       transport_is_running || return
-      if ((stop_connected == 0 && wait_count >= 20)); then
+      if ((stop_connected == 0 && wait_count >= 20 && SECONDS >= giveup_at)); then
         break
       fi
       if ((stop_connected == 1 && SECONDS >= stop_deadline)); then
         break
       fi
+      # Only force_stop, which exits (after clearing the read's timer), can
+      # interrupt these naps.
       if ((stop_connected == 1)); then
-        launcher_sleep 0.1
+        nap 0.1
       else
         wait_count=$((wait_count + 1))
-        launcher_sleep 0.25
+        nap 0.25
       fi
     done
   fi
@@ -1656,7 +1824,8 @@ cleanup_local() {
       "$runtime_dir/transport.foreground.failed" \
       "$runtime_dir/transport.interrupted" "$runtime_dir/transport.ready" \
       "$runtime_dir/transport.status" \
-      "$runtime_dir/transport.status.tmp"
+      "$runtime_dir/transport.status.tmp" \
+      "$runtime_dir/nap.fifo" "$runtime_dir/nap.on"
     rmdir "$runtime_dir" 2>/dev/null || true
   fi
 }
@@ -1668,10 +1837,13 @@ control_handoff_helper() {
   local control_marker=ETTUN_CONTROL
   local confirm_marker="ETTUN_CONFIRM:$stop_token"
   local confirmed_marker="ETTUN_CONFIRMED:$stop_token"
-  local child_pid="" cleanup_count foreground_pgid received_reply state
+  local child_pid="" cleanup_deadline cleanup_rounds foreground_pgid received_reply
   local foreground_deadline=$((SECONDS + FOREGROUND_GATE_TIMEOUT))
+  local connect_seen=0 connect_nap=0.25 connect_nap_cs=0
 
   trap '' HUP INT TERM
+  ettun_role=helper
+  zombie_check_cs=0
 
   # The helper is deliberately outside the transport job. It can observe both
   # terminal foreground ownership and the forwarded control port while the
@@ -1679,7 +1851,7 @@ control_handoff_helper() {
   while [[ ! -s "$runtime_dir/transport.pid" ]]; do
     kill -0 "$launcher_pid" 2>/dev/null || return 0
     [[ ! -e "$runtime_dir/control.stop" ]] || return 0
-    sleep 0.05
+    nap 0.05
   done
   IFS= read -r child_pid <"$runtime_dir/transport.pid" || return 1
   [[ "$child_pid" =~ ^[0-9]+$ ]] || return 1
@@ -1698,7 +1870,7 @@ control_handoff_helper() {
         : >"$runtime_dir/transport.foreground.failed"
         return 1
       fi
-      sleep 0.01
+      nap 0.01
     done
     kill -0 "$child_pid" 2>/dev/null || return 0
   fi
@@ -1710,15 +1882,22 @@ control_handoff_helper() {
   # TTIN in the background.
   : >"$runtime_dir/transport.foreground"
 
+  # With builtin naps, retry a refused connect quickly: until the transport's
+  # control listener binds, a refusal costs only a local syscall. Once a
+  # connect has succeeded without completing the handshake (the bootstrap
+  # listener, or a supervisor still starting), each retry opens an ET channel
+  # to VIA, so keep the slower cadence from then on to bound that churn over
+  # slow links. The sleep fallback keeps that cadence throughout, since each
+  # of its rounds launches processes.
   while kill -0 "$child_pid" 2>/dev/null; do
     if ! kill -0 "$launcher_pid" 2>/dev/null; then
       exec 9>&- 9<&-
       kill -KILL -- "-$child_pid" 2>/dev/null || true
       return 0
     fi
-    state=$(ps -o stat= -p "$child_pid" 2>/dev/null || true)
-    [[ "$state" != Z* ]] || return 0
+    process_is_live "$child_pid" "$connect_nap_cs" || return 0
     if open_control_stream; then
+      connect_seen=1
       # Proof that the transport's control listener bound; a later failure
       # cannot then be a control port lost before that bind.
       : >"$runtime_dir/control.connected"
@@ -1746,15 +1925,24 @@ control_handoff_helper() {
                   exec 9>&- 9<&-
                   break
                 }
-                sleep 0.1
+                nap 0.1
               done
               exec 9>&- 9<&-
               if ! kill -0 "$launcher_pid" 2>/dev/null; then
-                for ((cleanup_count = 0; cleanup_count < 20; cleanup_count++)); do
-                  kill -0 "$child_pid" 2>/dev/null || return 0
-                  sleep 0.1
+                # The launcher died, so closing the stream above was the
+                # stop request. The grace keeps its 20 polls of 0.1 s and
+                # also lasts at least 2 s; SECONDS counts whole seconds, so
+                # one more keeps that bound from ever being shorter.
+                cleanup_deadline=$((SECONDS + 2 + 1))
+                cleanup_rounds=0
+                while kill -0 "$child_pid" 2>/dev/null; do
+                  if ((cleanup_rounds >= 20 && SECONDS >= cleanup_deadline)); then
+                    kill -KILL -- "-$child_pid" 2>/dev/null || true
+                    break
+                  fi
+                  cleanup_rounds=$((cleanup_rounds + 1))
+                  nap 0.1
                 done
-                kill -KILL -- "-$child_pid" 2>/dev/null || true
               fi
               return 0
             fi
@@ -1766,7 +1954,11 @@ control_handoff_helper() {
       exec 9>&- 9<&-
     fi
     [[ ! -e "$runtime_dir/control.stop" ]] || return 0
-    sleep 0.25
+    connect_nap=0.25 connect_nap_cs=25
+    if ((connect_seen == 0 && nap_enabled == 1)); then
+      connect_nap=0.05 connect_nap_cs=5
+    fi
+    nap "$connect_nap"
   done
 }
 
@@ -1775,6 +1967,7 @@ run_transport() {
   local marker="$4"
   local stdout_log="$runtime_dir/stdout" stderr_log="$runtime_dir/stderr"
   local stdout_fifo="$runtime_dir/stdout.fifo" stderr_fifo="$runtime_dir/stderr.fifo"
+  local nap_fifo="$runtime_dir/nap.fifo"
   local foreground_status=0 handoff_resume_count=0 pre_attach_resume_count=0
   local worker_ready_deadline=0 worker_ready_timed_out=0
   local pre_attach_stop_signal=""
@@ -1784,10 +1977,20 @@ run_transport() {
   # controlling terminal. Keep stdin on fd 8 so the worker can authenticate
   # directly even though stdout/stderr pass through FIFOs.
   control_attached=0
-  rm -f "$stdout_log" "$stderr_log" "$stdout_fifo" "$stderr_fifo"
+  collision_seen=0
+  fatal_status=''
+  # Each attempt runs this once. A retry removes the previous attempt's FIFOs
+  # (nap.fifo included) so mkfifo cannot fail, and reopens fd 6 on the new one.
+  remove_existing "$stdout_log" "$stderr_log" "$stdout_fifo" "$stderr_fifo" \
+    "$nap_fifo" "$runtime_dir/nap.on"
   : >"$stdout_log"
   : >"$stderr_log"
-  mkfifo "$stdout_fifo" "$stderr_fifo" || return 1
+  nap_enabled=0
+  if nap_wanted; then
+    mkfifo "$stdout_fifo" "$stderr_fifo" "$nap_fifo" || return 1
+  else
+    mkfifo "$stdout_fifo" "$stderr_fifo" || return 1
+  fi
 
   pending_signal=0
   trap 'pending_signal=129' HUP
@@ -1795,17 +1998,34 @@ run_transport() {
   trap 'pending_signal=143' TERM
   (
     trap '' INT TERM HUP
-    exec tee "$stdout_log" <"$stdout_fifo"
+    exec tee "$stdout_log" <"$stdout_fifo" 6>&-
   ) &
   stdout_pid=$!
   (
     trap '' INT TERM HUP
-    exec tee "$stderr_log" <"$stderr_fifo" >&2
+    exec tee "$stderr_log" <"$stderr_fifo" >&2 6>&-
   ) &
   stderr_pid=$!
 
+  # Probe only under the flag-only traps above: a stop trap that ran its own
+  # timed reads inside the probe's read would cancel the probe's timeout.
+  if nap_wanted; then
+    # Read-write, so the open cannot block and the FIFO always has a writer.
+    if { exec 6<>"$nap_fifo"; } 2>/dev/null; then
+      nap_probe
+      # The worker uses its inherited fd 6 only after seeing this marker.
+      if ((nap_enabled == 0)) || ! : >"$runtime_dir/nap.on"; then
+        nap_enabled=0
+        exec 6>&-
+      fi
+    else
+      # Never leave a retry's fd 6 on the previous attempt's FIFO.
+      exec 6>&-
+    fi
+  fi
+
   [[ -t 8 ]] && use_terminal_handoff=1
-  rm -f "$runtime_dir/transport.pid" "$runtime_dir/control.attached" \
+  remove_existing "$runtime_dir/transport.pid" "$runtime_dir/control.attached" \
     "$runtime_dir/control.connected" \
     "$runtime_dir/control.stop" "$runtime_dir/transport.foreground" \
     "$runtime_dir/transport.foreground.failed" \
@@ -1823,7 +2043,8 @@ run_transport() {
     <&8 >"$stdout_fifo" 2>"$stderr_fifo" &
   transport_pid=$!
   trap '' TSTP
-  transport_job=$(job_for_pid "$transport_pid")
+  job_for_pid "$transport_pid"
+  transport_job=$job_spec
   if [[ -z "$transport_job" ]]; then
     printf 'ettun: could not identify the transport job\n' >&2
     kill_transport_tree "$transport_pid"
@@ -1833,16 +2054,18 @@ run_transport() {
   printf '%s\n' "$transport_pid" >"$runtime_dir/transport.pid"
   if ((use_terminal_handoff == 1)); then
     worker_ready_deadline=$((SECONDS + FOREGROUND_GATE_TIMEOUT))
+    zombie_check_cs=0
     while [[ ! -e "$runtime_dir/transport.ready" ]] &&
-      ((pending_signal == 0)) && transport_is_running; do
+      ((pending_signal == 0)) && transport_is_running 1; do
       if ((SECONDS >= worker_ready_deadline)); then
         printf 'ettun: timed out preparing the transport for terminal handoff\n' >&2
         worker_ready_timed_out=1
         break
       fi
       # Keep the launcher foreground so Ctrl-C reaches its pending-signal trap
-      # while the worker is still gated.
-      launcher_sleep 0.01
+      # while the worker is still gated. Those traps only set a flag, so a
+      # builtin nap is safe here.
+      nap 0.01
     done
 
     if ((pending_signal != 0)); then
@@ -1872,7 +2095,8 @@ run_transport() {
   if ((transport_reaped == 0)); then
     control_handoff_helper "$$" "$use_terminal_handoff" &
     control_helper_pid=$!
-    control_helper_job=$(job_for_pid "$control_helper_pid")
+    job_for_pid "$control_helper_pid"
+    control_helper_job=$job_spec
     if [[ -z "$control_helper_job" ]]; then
       printf 'ettun: could not identify the control helper job\n' >&2
       : >"$runtime_dir/control.stop"
@@ -1959,6 +2183,10 @@ run_transport() {
         transport_reaped=1
         break
       fi
+      # Not a nap: the stop traps are installed here, and stop_transport naps.
+      # A trap that runs `read -t` while an outer `read -t` waits can cancel
+      # the outer read's timeout, leaving that read blocked on a FIFO nothing
+      # writes. Waiting on a background sleep has no such interaction.
       launcher_sleep 0.1
     done
   fi
@@ -1988,6 +2216,7 @@ run_transport() {
         transport_status=1
         break
       fi
+      # Not a nap, for the same reason as the re-foreground pause above.
       launcher_sleep 0.1
       if ((signal_status != 0)) || ! transport_is_running; then
         continue
@@ -2033,7 +2262,9 @@ run_transport() {
   wait "$stderr_pid" 2>/dev/null || true
   stderr_pid=""
 
-  collision_seen=0
+  # A local signal decides the exit status before either scan result is read,
+  # so a stop skips both scans and their launches.
+  ((signal_status == 0)) || return 0
   # Stock ET 7.1 forwards the remote pty's output, so the marker can arrive with
   # a CRLF ending, or after a CR-terminated terminal sequence the shell printed
   # before running the command. Treat CR as a line break and still require an
