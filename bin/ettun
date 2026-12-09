@@ -28,7 +28,7 @@ STOP_PORT_OFFSET=4096
 REVERSE_PORT_OFFSET=2048
 MAX_RELAY_ATTEMPTS=5
 REMOTE_PORT_ROLE_COUNT=4
-REMOTE_PORT_SLOT_COUNT=$((RELAY_PORT_SPAN / (\
+REMOTE_PORT_SLOT_COUNT=$((RELAY_PORT_SPAN / (
   MAX_RELAY_ATTEMPTS * REMOTE_PORT_ROLE_COUNT)))
 MAX_HANDOFF_RESUMES=8
 FOREGROUND_GATE_TIMEOUT=10
@@ -763,15 +763,15 @@ choose_local_control_port() {
       # palettes. Stay inside that slot locally as well, so concurrent legs
       # cannot race before either control listener has bound.
       for ((probe = 0; probe < MAX_RELAY_ATTEMPTS * REMOTE_PORT_ROLE_COUNT; probe++)); do
-        palette_index=$(((attempt * REMOTE_PORT_ROLE_COUNT + probe) % (\
+        palette_index=$(((attempt * REMOTE_PORT_ROLE_COUNT + probe) % (
           MAX_RELAY_ATTEMPTS * REMOTE_PORT_ROLE_COUNT)))
-        candidate=$((RELAY_PORT_MIN + palette_index * REMOTE_PORT_SLOT_COUNT + \
+        candidate=$((RELAY_PORT_MIN + palette_index * REMOTE_PORT_SLOT_COUNT +
           slot))
         ((candidate % 2 == parity)) || continue
-        if ((candidate != local_port && candidate != target_port && \
-          candidate != reverse_port && candidate != reverse_target_port && \
-          candidate != relay_port && candidate != control_remote_port && \
-          candidate != stop_remote_port && \
+        if ((candidate != local_port && candidate != target_port &&
+          candidate != reverse_port && candidate != reverse_target_port &&
+          candidate != relay_port && candidate != control_remote_port &&
+          candidate != stop_remote_port &&
           candidate != reverse_transport_port)) &&
             ! local_port_in_use "$candidate"; then
           printf '%s\n' "$candidate"
@@ -785,13 +785,13 @@ choose_local_control_port() {
     # deterministic-but-spread sequence while excluding every fixed endpoint
     # and current remote role; a collision retry changes the sequence again.
     for ((probe = 0; probe < 64; probe++)); do
-      candidate=$((RELAY_PORT_MIN + (\
+      candidate=$((RELAY_PORT_MIN + (
         seed + attempt * RELAY_PORT_STRIDE + probe * 3571) % RELAY_PORT_SPAN))
       ((candidate % 2 == parity)) || continue
-      if ((candidate != local_port && candidate != target_port && \
-        candidate != reverse_port && candidate != reverse_target_port && \
-        candidate != relay_port && candidate != control_remote_port && \
-        candidate != stop_remote_port && \
+      if ((candidate != local_port && candidate != target_port &&
+        candidate != reverse_port && candidate != reverse_target_port &&
+        candidate != relay_port && candidate != control_remote_port &&
+        candidate != stop_remote_port &&
         candidate != reverse_transport_port)) &&
           ! local_port_in_use "$candidate"; then
         printf '%s\n' "$candidate"
@@ -2283,6 +2283,7 @@ run_transport() {
 # ignored so grep -q stopping early cannot fail the pipeline under pipefail.
 log_has_line() {
   local line="$1" log="$2"
+  # shellcheck disable=SC2337 # tr's status is ignored, so the race is moot.
   { LC_ALL=C tr '\r' '\n' <"$log" || :; } | grep -Fxq -- "$line"
 }
 
@@ -2485,40 +2486,40 @@ fi
 for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++)); do
   if [[ -n $remote_port_slot ]]; then
     palette_index=$((attempt * REMOTE_PORT_ROLE_COUNT))
-    relay_port=$((RELAY_PORT_MIN + \
+    relay_port=$((RELAY_PORT_MIN +
       palette_index * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
-    control_remote_port=$((RELAY_PORT_MIN + (\
+    control_remote_port=$((RELAY_PORT_MIN + (
       palette_index + 1) * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
-    stop_remote_port=$((RELAY_PORT_MIN + (\
+    stop_remote_port=$((RELAY_PORT_MIN + (
       palette_index + 2) * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
-    reverse_transport_port=$((RELAY_PORT_MIN + (\
+    reverse_transport_port=$((RELAY_PORT_MIN + (
       palette_index + 3) * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
   else
     relay_index=$(((port_seed + attempt * RELAY_PORT_STRIDE) % RELAY_PORT_SPAN))
     relay_port=$((RELAY_PORT_MIN + relay_index))
-    control_remote_port=$((RELAY_PORT_MIN + (\
+    control_remote_port=$((RELAY_PORT_MIN + (
       relay_index + CONTROL_PORT_OFFSET) % RELAY_PORT_SPAN))
-    stop_remote_port=$((RELAY_PORT_MIN + (\
+    stop_remote_port=$((RELAY_PORT_MIN + (
       relay_index + STOP_PORT_OFFSET) % RELAY_PORT_SPAN))
-    reverse_transport_port=$((RELAY_PORT_MIN + (\
+    reverse_transport_port=$((RELAY_PORT_MIN + (
       relay_index + REVERSE_PORT_OFFSET) % RELAY_PORT_SPAN))
   fi
   # Generated listeners exist in both endpoint namespaces. Avoid every fixed
   # route endpoint even when a service is not listening yet, so a tunnel cannot
   # preempt it and make a later service start fail.
-  if ((local_enabled == 1 && (\
-    local_port == relay_port || local_port == control_remote_port || \
-    local_port == stop_remote_port || local_port == reverse_transport_port || \
-    target_port == relay_port || target_port == control_remote_port || \
-    target_port == stop_remote_port || \
+  if ((local_enabled == 1 && (
+    local_port == relay_port || local_port == control_remote_port ||
+    local_port == stop_remote_port || local_port == reverse_transport_port ||
+    target_port == relay_port || target_port == control_remote_port ||
+    target_port == stop_remote_port ||
     target_port == reverse_transport_port))) ||
-      ((reverse_enabled == 1 && (\
-      reverse_port == relay_port || reverse_port == control_remote_port || \
-      reverse_port == stop_remote_port || \
-      reverse_port == reverse_transport_port || \
-      reverse_target_port == relay_port || \
-      reverse_target_port == control_remote_port || \
-      reverse_target_port == stop_remote_port || \
+      ((reverse_enabled == 1 && (
+      reverse_port == relay_port || reverse_port == control_remote_port ||
+      reverse_port == stop_remote_port ||
+      reverse_port == reverse_transport_port ||
+      reverse_target_port == relay_port ||
+      reverse_target_port == control_remote_port ||
+      reverse_target_port == stop_remote_port ||
       reverse_target_port == reverse_transport_port))); then
     continue
   fi

@@ -534,7 +534,7 @@ PY
     probe_control=${probe_control%%:*}
     _assert_exit "$label: slotted launch succeeds" 0 "$run_exit"
     if [[ $probe_control =~ ^[0-9]+$ ]] &&
-      ((probe_control >= 49152 && (\
+      ((probe_control >= 49152 && (
       probe_control - 49152) % 819 == probe_slot)); then
       _pass "$label: local control port stays in its remote port slot"
     else
@@ -1462,7 +1462,7 @@ mixed_relay_port=$(sed -n 's/^ettun_relay_port=//p' <<<"$mixed_remote")
 mixed_reverse_port=$(sed -n 's/^ettun_reverse_port=//p' <<<"$mixed_remote")
 remote_state="$remote_cache/ettun/$mixed_key"
 remote_owner="$remote_state/owner"
-rm -f "$remote_data_dir"/*
+rm -f "${remote_data_dir:?}"/*
 _start_remote_supervisor "$mixed_remote" "$mixed_control" "$mixed_stop"
 mixed_supervisor_pid=$remote_pid
 _wait_for_file "$remote_owner" ||
@@ -1511,7 +1511,7 @@ rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
 # A fixed reverse port cannot be retried under a different number. Prove that
 # its bind failure is fatal and that the already-started local relay is still
 # reclaimed.
-rm -f "$remote_data_dir"/*
+rm -f "${remote_data_dir:?}"/*
 mixed_collision_local_ready="$tmp/mixed-collision-local-ready"
 mixed_collision_local_pid=
 rm -f "$mixed_collision_local_ready"
@@ -1569,7 +1569,7 @@ reverse_only_key=$(sed -n 's/^ettun_key=//p' <<<"$reverse_only_remote")
 reverse_only_token=$(sed -n 's/^ettun_token=//p' <<<"$reverse_only_remote")
 remote_state="$remote_cache/ettun/$reverse_only_key"
 remote_owner="$remote_state/owner"
-rm -f "$remote_data_dir"/*
+rm -f "${remote_data_dir:?}"/*
 _start_remote_supervisor "$reverse_only_remote" \
   "$reverse_only_control" "$reverse_only_stop"
 reverse_only_pid=$remote_pid
