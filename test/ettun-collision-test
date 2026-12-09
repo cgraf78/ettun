@@ -1226,6 +1226,7 @@ for record_case in attached pre-attachment; do
     ETTUN_TEST_CONTROL_READY="$record_dir/ready" \
     ETTUN_TEST_CONTROL_ATTACHED="$record_attached_file" \
     ETTUN_TEST_CONTROL_LINGER="$record_linger" \
+    ETTUN_TEST_CONTROL_LINGERED="$record_dir/lingered" \
     ETTUN_TRANSPORT="$bin/delayed-control-transport" \
     bash "$SCRIPT" gateway.example 10463 service.internal 443 \
     </dev/null >"$record_dir/stdout" 2>"$record_dir/stderr" &
@@ -1286,6 +1287,10 @@ for record_case in attached pre-attachment; do
       _fail "launches (attached): the run polls ps at most twice a second ($record_ps_all in ${record_seconds}s)"
     fi
   fi
+  # The stop waits for the lingering transport to exit by itself rather
+  # than killing it, after an acknowledged pre-attachment stop as well.
+  _assert_file_exists "launches ($record_case): the stop waits out the transport's shutdown" \
+    "$record_dir/lingered"
   if compgen -G "$record_dir/runtime/ettun.*" >/dev/null; then
     _fail "launches ($record_case): removes the runtime directory"
   else

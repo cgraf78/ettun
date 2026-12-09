@@ -16,11 +16,13 @@ load measurements.
   validation, signal forwarding, stop latency before and after attachment,
   parent death, and process-tree cleanup. The stop-latency and parent-death
   cases run with ettun's builtin naps and again with its `sleep` fallback
-  (`ETTUN_INTERNAL_NAP=sleep`). Its local-launch cases put the fixture's
-  exec recorder on ettun's PATH and check which tools the local side still
-  launches per phase, how fast the control helper retries a listener that
-  closes every connection, that the adapter never inherits the nap FIFO, and,
-  statically, that nothing in `bin/ettun` writes to it.
+  (`ETTUN_INTERNAL_NAP=sleep`). The attached and pre-attachment stop cases
+  in its local-launch section, and the unanswered pre-attachment stop, put
+  the fixture's exec recorder on ettun's PATH and check which recorded tools
+  the local side still launches per phase. The rest of that section checks
+  how fast the control helper retries a listener that closes every
+  connection, that the adapter never inherits the nap FIFO, and, statically,
+  that nothing in `bin/ettun` writes to it.
 - `ettun-custom-test` covers the legacy and capability-negotiated adapter
   contracts, worker status publication, pseudo-terminal authentication,
   Ctrl-C/Ctrl-Z behavior, and the foreground handoff between launcher and

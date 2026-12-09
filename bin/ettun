@@ -182,10 +182,14 @@ run_transport_worker() {
   # The worker inherits the launcher's nap descriptor rather than opening its
   # own. The launcher publishes nap.on only after its own probe passed, so a
   # descriptor 6 that ettun's caller happened to leave open is never read.
+  # Only the terminal gate below naps, so a run without a terminal skips the
+  # probe; either way the adapter must not inherit the FIFO.
   ettun_role=worker
   if [[ -e "$worker_runtime_dir/nap.on" ]]; then
     worker_nap_fd=1
-    [[ ! -p /dev/fd/6 ]] || nap_probe
+    if ((worker_terminal_handoff == 1)) && [[ -p /dev/fd/6 ]]; then
+      nap_probe
+    fi
   fi
 
   if ((worker_terminal_handoff == 1)); then
@@ -1706,11 +1710,12 @@ stop_transport() {
     # After attachment, closing the held control stream is the stop request. Keep
     # a stopped transport group runnable so ET can deliver EOF and the remote
     # supervisor can reap its relay before the launcher exits. The helper holds
-    # that stream on fd 9 and would close it only at its next poll of
-    # control.stop, so stop it now: its death closes the stream. Poll briefly
-    # so the launcher returns as soon as ET exits; the hint still waits ~5 s.
-    # Only force_stop, which exits, can interrupt these naps.
-    stop_control_helper_now
+    # that stream on fd 9 and closes it itself at its next poll of
+    # control.stop (within one 0.1 s nap), the same ordered close the remote
+    # supervisor has always seen; killing the helper instead once left a real
+    # ET session stuck connected. Poll briefly so the launcher returns as soon
+    # as ET exits; the hint still waits ~5 s. Only force_stop, which exits,
+    # can interrupt these naps.
     hint_at=$((SECONDS + 5))
     zombie_check_cs=0
     while transport_is_running 10; do
@@ -1756,10 +1761,13 @@ stop_transport() {
         exec 9>&- 9<&-
         # The acknowledged request needs no repeat. Wait for ET to exit until
         # 30 s after the stop's start, the span the original 30 one-second
-        # polls covered. SECONDS counts whole seconds; one more keeps that
-        # span from ever being shorter.
+        # polls covered (SECONDS counts whole seconds; one more keeps that
+        # span from ever being shorter), and in any case at least 12 s after
+        # the acknowledgement, the least the earlier counted polls left
+        # after an acknowledgement that came as late as possible.
         if ((stop_connected == 1)); then
           stop_deadline=$((stop_started + 30 + 1))
+          ((stop_deadline >= SECONDS + 12)) || stop_deadline=$((SECONDS + 12))
         fi
       fi
       transport_is_running || return
@@ -1829,7 +1837,7 @@ control_handoff_helper() {
   local control_marker=ETTUN_CONTROL
   local confirm_marker="ETTUN_CONFIRM:$stop_token"
   local confirmed_marker="ETTUN_CONFIRMED:$stop_token"
-  local child_pid="" cleanup_deadline foreground_pgid received_reply
+  local child_pid="" cleanup_deadline cleanup_rounds foreground_pgid received_reply
   local foreground_deadline=$((SECONDS + FOREGROUND_GATE_TIMEOUT))
   local connect_seen=0 connect_nap=0.25 connect_nap_cs=0
 
@@ -1922,15 +1930,17 @@ control_handoff_helper() {
               exec 9>&- 9<&-
               if ! kill -0 "$launcher_pid" 2>/dev/null; then
                 # The launcher died, so closing the stream above was the
-                # stop request. This grace used to be 20 polls of 0.1 s;
-                # SECONDS counts whole seconds, so one more keeps the bound
-                # from ever being shorter than those polls.
+                # stop request. The grace keeps its 20 polls of 0.1 s and
+                # also lasts at least 2 s; SECONDS counts whole seconds, so
+                # one more keeps that bound from ever being shorter.
                 cleanup_deadline=$((SECONDS + 2 + 1))
+                cleanup_rounds=0
                 while kill -0 "$child_pid" 2>/dev/null; do
-                  if ((SECONDS >= cleanup_deadline)); then
+                  if ((cleanup_rounds >= 20 && SECONDS >= cleanup_deadline)); then
                     kill -KILL -- "-$child_pid" 2>/dev/null || true
                     break
                   fi
+                  cleanup_rounds=$((cleanup_rounds + 1))
                   nap 0.1
                 done
               fi

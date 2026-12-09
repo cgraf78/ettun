@@ -753,9 +753,14 @@ _write_stub "$bin/delayed-control-transport" \
   'server.close()' \
   '# Optionally keep running after the control EOF, as ET does while it' \
   '# finishes its own shutdown, so a case can observe the stop poll.' \
+  '# ETTUN_TEST_CONTROL_LINGERED marks that the linger ran to its end, so a' \
+  '# case can tell an exit from a kill.' \
   'linger = float(os.environ.get("ETTUN_TEST_CONTROL_LINGER", "0"))' \
   'if linger:' \
   '    time.sleep(linger)' \
+  '    lingered = os.environ.get("ETTUN_TEST_CONTROL_LINGERED")' \
+  '    if lingered:' \
+  '        open(lingered, "wb").close()' \
   'PY'
 # Accepts each control connection and closes it at once, the way ET's local
 # listener behaves while nothing on VIA accepts the forwarded channel yet. Each
