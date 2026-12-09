@@ -378,9 +378,12 @@ _assert_eq "verbose transport: is not retried" "1" "$attempts"
 signal_transport_pid_file="$tmp/signal-transport.pid"
 signal_child_pid_file="$tmp/signal-child.pid"
 signal_runtime_root="$tmp/signal-runtime"
+signal_record="$tmp/signal-launches"
 mkdir -p "$signal_runtime_root"
-PATH="$bin:$test_system_path" \
+: >"$signal_record"
+PATH="$recorder_bin:$bin:$test_system_path" \
   TMPDIR="$signal_runtime_root" \
+  ETTUN_TEST_RECORD_LOG="$signal_record" \
   HOME="$test_home" \
   XDG_STATE_HOME="$test_home/state" \
   ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
@@ -414,16 +417,28 @@ if [[ -n "$signal_runtime_dir" ]]; then
 else
   _fail "signal handling: creates private runtime state"
 fi
-kill -TERM "$signal_tunnel_pid"
-wait_deadline=$((SECONDS + WAIT_DEADLINE_SECONDS))
-while ((SECONDS < wait_deadline)); do
-  signal_state=$(ps -o stat= -p "$signal_tunnel_pid" 2>/dev/null || true)
-  [[ -z "$signal_state" || "$signal_state" == *Z* ]] && break
-  sleep 0.1
-done
+# No control listener ever answers this transport, so the stop retries the
+# forwarded control port until it gives up. That bound used to be 20 polls of
+# 0.25 s; builtin naps make each poll cheaper, but the wait must not shrink,
+# and with the exec recorder on PATH none of those polls may launch sleep.
+printf 'PHASE stop\n' >>"$signal_record"
+signal_seconds=$(_seconds_until_stopped_after_signal TERM "$signal_tunnel_pid") ||
+  signal_seconds=
+[[ -n $signal_seconds ]] || kill -KILL "$signal_tunnel_pid" 2>/dev/null || true
 signal_exit=0
 wait "$signal_tunnel_pid" || signal_exit=$?
 _assert_exit "signal handling: preserves TERM status" 143 "$signal_exit"
+if [[ -n $signal_seconds ]] && ! _seconds_below "$signal_seconds" 5; then
+  _pass "signal handling: an unanswered stop still retries for 5s"
+else
+  _fail "signal handling: an unanswered stop still retries for 5s (took ${signal_seconds:-too long})"
+fi
+_assert_eq "signal handling: the recorder sees ettun's own launches" 1 \
+  "$(($(_recorded_role_count "$signal_record" ettun) > 0))"
+if ((nap_bash_major >= 5)); then
+  _assert_eq "signal handling: the unanswered stop's polls launch no sleep" "" \
+    "$(_recorded_launches "$signal_record" sleep stop)"
+fi
 if _wait_for_processes_stopped "$signal_transport_pid" "$signal_child_pid"; then
   _pass "signal handling: terminates the adapter process tree"
 else
@@ -436,43 +451,133 @@ else
   _fail "signal handling: removes status publication state"
 fi
 
-rm -f "$signal_transport_pid_file" "$signal_child_pid_file"
-PATH="$bin:$test_system_path" \
+# The control helper outlives a SIGKILLed launcher and must still remove the
+# adapter tree, whether it waits with builtin naps or sleeps.
+for nap_mode in "${nap_modes[@]}"; do
+  _nap_mode "$nap_mode"
+  rm -f "$signal_transport_pid_file" "$signal_child_pid_file"
+  PATH="$bin:$test_system_path" \
+    HOME="$test_home" \
+    XDG_STATE_HOME="$test_home/state" \
+    ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    ETTUN_INTERNAL_NAP="$nap_env" \
+    ETTUN_TEST_TRANSPORT_PID="$signal_transport_pid_file" \
+    ETTUN_TEST_TRANSPORT_CHILD_PID="$signal_child_pid_file" \
+    ETTUN_TRANSPORT="$bin/blocking-transport" \
+    bash "$SCRIPT" gateway.example 10451 service.internal 443 \
+    </dev/null >"$tmp/sigkill.stdout" 2>"$tmp/sigkill.stderr" &
+  sigkill_tunnel_pid=$!
+  _wait_for_file "$signal_transport_pid_file" ||
+    _fail "parent death$nap_label: transport starts"
+  _wait_for_file "$signal_child_pid_file" ||
+    _fail "parent death$nap_label: adapter child starts"
+  read -r sigkill_transport_pid <"$signal_transport_pid_file"
+  read -r sigkill_child_pid <"$signal_child_pid_file"
+  kill -KILL "$sigkill_tunnel_pid"
+  sigkill_exit=0
+  wait "$sigkill_tunnel_pid" 2>/dev/null || sigkill_exit=$?
+  _assert_exit "parent death$nap_label: launcher reports SIGKILL" 137 "$sigkill_exit"
+  if _wait_for_processes_stopped "$sigkill_transport_pid" "$sigkill_child_pid"; then
+    _pass "parent death$nap_label: watchdog terminates the adapter process tree"
+  else
+    _fail "parent death$nap_label: watchdog terminates the adapter process tree"
+    kill -KILL "$sigkill_transport_pid" "$sigkill_child_pid" 2>/dev/null || true
+  fi
+
+  # After attachment, the helper's closing of the held stream is the stop
+  # request, and the transport gets a grace period to exit before the helper
+  # kills its group. That grace used to be 20 polls of 0.1 s; with a
+  # transport that lingers past it, the kill must still come, and not sooner.
+  grace_dir="$tmp/parent-death-grace-$nap_mode"
+  mkdir -p "$grace_dir"
+  PATH="$bin:$test_extended_system_path" \
+    HOME="$test_home" \
+    XDG_STATE_HOME="$test_home/state" \
+    ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    ETTUN_INTERNAL_NAP="$nap_env" \
+    ETTUN_TEST_TRANSPORT_PID="$grace_dir/transport.pid" \
+    ETTUN_TEST_CONTROL_TOKEN="$grace_dir/token" \
+    ETTUN_TEST_CONTROL_READY="$grace_dir/ready" \
+    ETTUN_TEST_CONTROL_ATTACHED="$grace_dir/attached" \
+    ETTUN_TEST_CONTROL_EOF="$grace_dir/eof" \
+    ETTUN_TEST_CONTROL_LINGER="$((3 * WAIT_DEADLINE_SECONDS))" \
+    ETTUN_TRANSPORT="$bin/delayed-control-transport" \
+    bash "$SCRIPT" gateway.example 10465 service.internal 443 \
+    </dev/null >"$grace_dir/stdout" 2>"$grace_dir/stderr" &
+  grace_tunnel_pid=$!
+  grace_transport_pid=
+  if _wait_for_file "$grace_dir/transport.pid" &&
+    _wait_for_marker "$grace_dir/attached"; then
+    read -r grace_transport_pid <"$grace_dir/transport.pid"
+    kill -KILL "$grace_tunnel_pid"
+    wait "$grace_tunnel_pid" 2>/dev/null || true
+    grace_start=$(_now)
+    _wait_for_marker "$grace_dir/eof" ||
+      _fail "parent death$nap_label: attached helper closes the control stream"
+    if _wait_for_processes_stopped "$grace_transport_pid"; then
+      grace_seconds=$(awk -v start="$grace_start" -v end="$(_now)" \
+        'BEGIN { printf "%.2f", end - start }')
+      if ! _seconds_below "$grace_seconds" 2; then
+        _pass "parent death$nap_label: a lingering attached transport keeps its grace"
+      else
+        _fail "parent death$nap_label: a lingering attached transport keeps its grace (killed after ${grace_seconds}s)"
+      fi
+    else
+      _fail "parent death$nap_label: a lingering attached transport is killed"
+      kill -KILL "$grace_transport_pid" 2>/dev/null || true
+    fi
+  else
+    _fail "parent death$nap_label: attached transport starts"
+    kill -KILL "$grace_tunnel_pid" 2>/dev/null || true
+    wait "$grace_tunnel_pid" 2>/dev/null || true
+  fi
+done
+
+# A second signal during an unacknowledged pre-attachment stop forces the
+# local stop while the launcher waits in a timed read for the reply. That
+# read's `IFS=` prefix used to reach the force-stop trap, whose process-tree
+# walk then found no children and left the adapter running. The transport
+# lingers after its control EOF, as ET does while it tries to reconnect, so
+# only that tree walk can end it in time.
+silent_dir="$tmp/silent-stop"
+mkdir -p "$silent_dir"
+PATH="$bin:$test_extended_system_path" \
   HOME="$test_home" \
   XDG_STATE_HOME="$test_home/state" \
   ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-  ETTUN_TEST_TRANSPORT_PID="$signal_transport_pid_file" \
-  ETTUN_TEST_TRANSPORT_CHILD_PID="$signal_child_pid_file" \
-  ETTUN_TRANSPORT="$bin/blocking-transport" \
-  bash "$SCRIPT" gateway.example 10451 service.internal 443 \
-  </dev/null >"$tmp/sigkill.stdout" 2>"$tmp/sigkill.stderr" &
-sigkill_tunnel_pid=$!
-_wait_for_file "$signal_transport_pid_file" ||
-  _fail "parent death: transport starts"
-_wait_for_file "$signal_child_pid_file" ||
-  _fail "parent death: adapter child starts"
-read -r sigkill_transport_pid <"$signal_transport_pid_file"
-read -r sigkill_child_pid <"$signal_child_pid_file"
-kill -KILL "$sigkill_tunnel_pid"
-sigkill_exit=0
-wait "$sigkill_tunnel_pid" 2>/dev/null || sigkill_exit=$?
-_assert_exit "parent death: launcher reports SIGKILL" 137 "$sigkill_exit"
-wait_deadline=$((SECONDS + WAIT_DEADLINE_SECONDS))
-while ((SECONDS < wait_deadline)); do
-  sigkill_transport_state=$(ps -o stat= -p "$sigkill_transport_pid" 2>/dev/null || true)
-  sigkill_child_state=$(ps -o stat= -p "$sigkill_child_pid" 2>/dev/null || true)
-  if [[ -z "$sigkill_transport_state" || "$sigkill_transport_state" == *Z* ]] &&
-    [[ -z "$sigkill_child_state" || "$sigkill_child_state" == *Z* ]]; then
-    break
+  ETTUN_TEST_TRANSPORT_PID="$silent_dir/transport.pid" \
+  ETTUN_TEST_CONTROL_TOKEN="$silent_dir/token" \
+  ETTUN_TEST_CONTROL_READY="$silent_dir/ready" \
+  ETTUN_TEST_CONTROL_SILENT=1 \
+  ETTUN_TEST_CONTROL_LINGER="$((3 * WAIT_DEADLINE_SECONDS))" \
+  ETTUN_TRANSPORT="$bin/delayed-control-transport" \
+  bash "$SCRIPT" gateway.example 10466 service.internal 443 \
+  </dev/null >"$silent_dir/stdout" 2>"$silent_dir/stderr" &
+silent_tunnel_pid=$!
+silent_transport_pid=
+if _wait_for_file "$silent_dir/transport.pid" &&
+  _wait_for_marker "$silent_dir/ready"; then
+  read -r silent_transport_pid <"$silent_dir/transport.pid"
+  kill -TERM "$silent_tunnel_pid"
+  if _wait_for_file "$silent_dir/token"; then
+    kill -TERM "$silent_tunnel_pid"
+  else
+    _fail "signal handling: an unacknowledged stop reaches the control listener"
+    kill -KILL "$silent_tunnel_pid" 2>/dev/null || true
   fi
-  sleep 0.1
-done
-if [[ -z "$sigkill_transport_state" || "$sigkill_transport_state" == *Z* ]] &&
-  [[ -z "$sigkill_child_state" || "$sigkill_child_state" == *Z* ]]; then
-  _pass "parent death: watchdog terminates the adapter process tree"
 else
-  _fail "parent death: watchdog terminates the adapter process tree"
-  kill -KILL "$sigkill_transport_pid" "$sigkill_child_pid" 2>/dev/null || true
+  _fail "signal handling: silent-control transport starts"
+  kill -KILL "$silent_tunnel_pid" 2>/dev/null || true
+fi
+silent_exit=0
+wait "$silent_tunnel_pid" || silent_exit=$?
+_assert_exit "signal handling: a second TERM forces an unacknowledged stop" 143 "$silent_exit"
+if [[ -n $silent_transport_pid ]] &&
+  _wait_for_processes_stopped "$silent_transport_pid"; then
+  _pass "signal handling: a forced stop during a control read removes the adapter"
+else
+  _fail "signal handling: a forced stop during a control read removes the adapter"
+  [[ -z $silent_transport_pid ]] || kill -KILL "$silent_transport_pid" 2>/dev/null || true
 fi
 
 delayed_transport_pid_file="$tmp/delayed-transport.pid"
@@ -565,72 +670,82 @@ fi
 # bound instead of passing by luck. Arm it only once the transport stub has
 # finished its own startup `sleep 1`.
 drain_bound=$((2 * ETTUN_TEST_TIME_SCALE))
-for drain_case in attached pre-attachment; do
-  drain_dir="$tmp/drain-$drain_case"
-  mkdir -p "$drain_dir"
-  mkdir -p "$drain_dir/runtime"
-  drain_attached_file=
-  [[ $drain_case != attached ]] || drain_attached_file="$drain_dir/attached"
-  PATH="$stretch_bin:$bin:$test_extended_system_path" \
-    TMPDIR="$drain_dir/runtime" \
-    HOME="$test_home" \
-    XDG_STATE_HOME="$test_home/state" \
-    ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-    ETTUN_TEST_STRETCH_ARM="$drain_dir/arm" \
-    ETTUN_TEST_STRETCH_MARKER="$drain_dir/stretched" \
-    ETTUN_TEST_TRANSPORT_PID="$drain_dir/transport.pid" \
-    ETTUN_TEST_CONTROL_TOKEN="$drain_dir/token" \
-    ETTUN_TEST_CONTROL_READY="$drain_dir/ready" \
-    ETTUN_TEST_CONTROL_ATTACHED="$drain_attached_file" \
-    ETTUN_TRANSPORT="$bin/delayed-control-transport" \
-    bash "$SCRIPT" gateway.example 10449 service.internal 443 \
-    </dev/null >"$drain_dir/stdout" 2>"$drain_dir/stderr" &
-  drain_tunnel_pid=$!
-  drain_ready=1
-  _wait_for_file "$drain_dir/transport.pid" || drain_ready=0
-  _wait_for_marker "$drain_dir/ready" || drain_ready=0
-  if [[ -n $drain_attached_file ]]; then
-    _wait_for_marker "$drain_attached_file" || drain_ready=0
-    # A stop takes the attached path once the helper publishes attachment.
-    drain_wait=$((SECONDS + WAIT_DEADLINE_SECONDS))
-    until compgen -G "$drain_dir/runtime/ettun.*/control.attached" >/dev/null; do
-      ((SECONDS < drain_wait)) || {
-        drain_ready=0
-        break
-      }
-      sleep 0.05
-    done
-  fi
-  if ((drain_ready == 0)); then
-    _fail "stop latency ($drain_case): transport reaches the stop point"
-    kill -KILL "$drain_tunnel_pid" 2>/dev/null || true
-  fi
-  read -r drain_transport_pid <"$drain_dir/transport.pid" || true
-  : >"$drain_dir/arm"
-  drain_seconds=
-  drain_seconds=$(_seconds_until_stopped_after_signal TERM "$drain_tunnel_pid") ||
+# Run each case with builtin naps and with the sleep fallback.
+for drain_mode in "${nap_modes[@]}"; do
+  _nap_mode "$drain_mode"
+  for drain_case in attached pre-attachment; do
+    drain_dir="$tmp/drain-$drain_case-$drain_mode"
+    mkdir -p "$drain_dir"
+    mkdir -p "$drain_dir/runtime"
+    drain_attached_file=
+    [[ $drain_case != attached ]] || drain_attached_file="$drain_dir/attached"
+    PATH="$stretch_bin:$bin:$test_extended_system_path" \
+      TMPDIR="$drain_dir/runtime" \
+      ETTUN_INTERNAL_NAP="$nap_env" \
+      HOME="$test_home" \
+      XDG_STATE_HOME="$test_home/state" \
+      ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+      ETTUN_TEST_STRETCH_ARM="$drain_dir/arm" \
+      ETTUN_TEST_STRETCH_MARKER="$drain_dir/stretched" \
+      ETTUN_TEST_TRANSPORT_PID="$drain_dir/transport.pid" \
+      ETTUN_TEST_CONTROL_TOKEN="$drain_dir/token" \
+      ETTUN_TEST_CONTROL_READY="$drain_dir/ready" \
+      ETTUN_TEST_CONTROL_ATTACHED="$drain_attached_file" \
+      ETTUN_TRANSPORT="$bin/delayed-control-transport" \
+      bash "$SCRIPT" gateway.example 10449 service.internal 443 \
+      </dev/null >"$drain_dir/stdout" 2>"$drain_dir/stderr" &
+    drain_tunnel_pid=$!
+    drain_ready=1
+    _wait_for_file "$drain_dir/transport.pid" || drain_ready=0
+    _wait_for_marker "$drain_dir/ready" || drain_ready=0
+    if [[ -n $drain_attached_file ]]; then
+      _wait_for_marker "$drain_attached_file" || drain_ready=0
+      # A stop takes the attached path once the helper publishes attachment.
+      drain_wait=$((SECONDS + WAIT_DEADLINE_SECONDS))
+      until compgen -G "$drain_dir/runtime/ettun.*/control.attached" >/dev/null; do
+        ((SECONDS < drain_wait)) || {
+          drain_ready=0
+          break
+        }
+        sleep 0.05
+      done
+    fi
+    if ((drain_ready == 0)); then
+      _fail "stop latency ($drain_case)$nap_label: transport reaches the stop point"
+      kill -KILL "$drain_tunnel_pid" 2>/dev/null || true
+    fi
+    read -r drain_transport_pid <"$drain_dir/transport.pid" || true
+    : >"$drain_dir/arm"
     drain_seconds=
-  drain_exit=0
-  if [[ -z $drain_seconds ]]; then
-    kill -KILL "$drain_tunnel_pid" 2>/dev/null || true
-  fi
-  wait "$drain_tunnel_pid" || drain_exit=$?
-  _assert_exit "stop latency ($drain_case): preserves TERM status" 143 "$drain_exit"
-  if [[ -n $drain_seconds ]] && _seconds_below "$drain_seconds" "$drain_bound"; then
-    _pass "stop latency ($drain_case): exits within ${drain_bound}s of TERM"
-  else
-    _fail "stop latency ($drain_case): exits within ${drain_bound}s of TERM (took ${drain_seconds:-too long})"
-  fi
-  if [[ $drain_case == pre-attachment ]]; then
-    _assert_contains "stop latency (pre-attachment): uses the authenticated stop" \
-      "ETTUN_STOP:" "$(cat "$drain_dir/token" 2>/dev/null)"
-  fi
-  if [[ "$drain_transport_pid" =~ ^[0-9]+$ ]] &&
-    ! _wait_for_processes_stopped "$drain_transport_pid"; then
-    _fail "stop latency ($drain_case): transport stops"
-    kill -KILL "$drain_transport_pid" 2>/dev/null || true
-  fi
-  _kill_stretched_sleeps "$drain_dir/stretched"
+    drain_seconds=$(_seconds_until_stopped_after_signal TERM "$drain_tunnel_pid") ||
+      drain_seconds=
+    drain_exit=0
+    if [[ -z $drain_seconds ]]; then
+      kill -KILL "$drain_tunnel_pid" 2>/dev/null || true
+    fi
+    wait "$drain_tunnel_pid" || drain_exit=$?
+    _assert_exit "stop latency ($drain_case)$nap_label: preserves TERM status" 143 "$drain_exit"
+    if [[ -n $drain_seconds ]] && _seconds_below "$drain_seconds" "$drain_bound"; then
+      _pass "stop latency ($drain_case)$nap_label: exits within ${drain_bound}s of TERM"
+    else
+      _fail "stop latency ($drain_case)$nap_label: exits within ${drain_bound}s of TERM (took ${drain_seconds:-too long})"
+    fi
+    if [[ $drain_case == pre-attachment ]]; then
+      _assert_contains "stop latency (pre-attachment)$nap_label: uses the authenticated stop" \
+        "ETTUN_STOP:" "$(cat "$drain_dir/token" 2>/dev/null)"
+    fi
+    if [[ "$drain_transport_pid" =~ ^[0-9]+$ ]] &&
+      ! _wait_for_processes_stopped "$drain_transport_pid"; then
+      _fail "stop latency ($drain_case)$nap_label: transport stops"
+      kill -KILL "$drain_transport_pid" 2>/dev/null || true
+    fi
+    if compgen -G "$drain_dir/runtime/ettun.*" >/dev/null; then
+      _fail "stop latency ($drain_case)$nap_label: removes the runtime directory"
+    else
+      _pass "stop latency ($drain_case)$nap_label: removes the runtime directory"
+    fi
+    _kill_stretched_sleeps "$drain_dir/stretched"
+  done
 done
 terminal_transport_pid_file="$tmp/terminal-transport.pid"
 terminal_control_token_file="$tmp/terminal-control.token"
@@ -1045,6 +1160,221 @@ done
 _assert_eq "client identity fallback: removes losing candidates" \
   0 "$identity_temp_count"
 rm -f "$bin/ln" "$bin/mkdir" "$bin/gnumkdir" "$bin/mv"
+
+echo ""
+echo "=== ettun local process launches ==="
+
+# Builtin naps time out a read on a private FIFO that nothing may write: data
+# there would end a wait early (nap then falls back to a full sleep). Reject
+# any write redirection to fd 6 or to nap.fifo in the command; the sample
+# proves each write form is caught and the read-write open is not. This is a
+# guardrail for the forms ettun's code uses (fd 6 redirections and the two
+# spellings of the FIFO's path), not a shell parser.
+_nap_write_lint() {
+  "$test_python" - "$1" <<'PY'
+import re
+import sys
+
+writes = [
+    re.compile(r">&\s*6(?![0-9])"),
+    re.compile(r"(?<![<0-9])[0-9]*>>?\s*\"?\$\{?(nap_fifo|[a-z_]*runtime_dir\}?/nap\.fifo)"),
+    re.compile(r"\b6>(?!&-)"),
+]
+with open(sys.argv[1], encoding="utf-8") as source:
+    for number, line in enumerate(source, 1):
+        if any(pattern.search(line) for pattern in writes):
+            print(f"{number}: {line.strip()}")
+PY
+}
+nap_lint_sample="$tmp/nap-lint-sample"
+printf '%s\n' 'printf x >&6' 'exec 6>"$nap_fifo"' ': >>"$runtime_dir/nap.fifo"' \
+  'printf x 1>& 6' 'exec 6<>"$nap_fifo"' 'exec 6>&-' 'read -r -u 6 _' \
+  'rm -f "$runtime_dir/nap.fifo"' >"$nap_lint_sample"
+_assert_eq "nap FIFO lint: flags writes but not the open, close, or reads" \
+  "1 2 3 4" "$(_nap_write_lint "$nap_lint_sample" | sed 's/:.*//' | tr '\n' ' ' | sed 's/ $//')"
+_assert_eq "nap FIFO lint: nothing in ettun writes to the nap FIFO" "" \
+  "$(_nap_write_lint "$SCRIPT")"
+_assert_eq "nap FIFO lint: ettun opens the nap FIFO in one place" "1" \
+  "$(grep -c 'exec 6<>"$nap_fifo"' "$SCRIPT")"
+
+# Every process ettun launches costs a noticeable fraction of a second on a
+# host that vets each exec, so the local side waits with builtin naps and
+# skips work a stop does not need. With the exec recorder on PATH, check what
+# remains: on the builtin-nap path no ettun process launches sleep (these
+# cases have no terminal, so the launcher's job-control pauses, which keep
+# launcher_sleep, never run), nothing launches awk, a stop launches none of
+# the log-scan tools, and ps stays within its half-second cadence. The
+# attached transport lingers after the control EOF, like ET finishing its
+# own shutdown, so the stop poll runs for a measurable time.
+record_linger=$((2 * ETTUN_TEST_TIME_SCALE))
+for record_case in attached pre-attachment; do
+  record_dir="$tmp/record-$record_case"
+  mkdir -p "$record_dir/runtime"
+  record_log="$record_dir/launches"
+  : >"$record_log"
+  record_attached_file=
+  [[ $record_case != attached ]] || record_attached_file="$record_dir/attached"
+  record_start=$(_now)
+  PATH="$recorder_bin:$bin:$test_extended_system_path" \
+    TMPDIR="$record_dir/runtime" \
+    HOME="$test_home" \
+    XDG_STATE_HOME="$test_home/state" \
+    ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    ETTUN_TEST_RECORD_LOG="$record_log" \
+    ETTUN_TEST_TRANSPORT_PID="$record_dir/transport.pid" \
+    ETTUN_TEST_CONTROL_TOKEN="$record_dir/token" \
+    ETTUN_TEST_CONTROL_READY="$record_dir/ready" \
+    ETTUN_TEST_CONTROL_ATTACHED="$record_attached_file" \
+    ETTUN_TEST_CONTROL_LINGER="$record_linger" \
+    ETTUN_TRANSPORT="$bin/delayed-control-transport" \
+    bash "$SCRIPT" gateway.example 10463 service.internal 443 \
+    </dev/null >"$record_dir/stdout" 2>"$record_dir/stderr" &
+  record_pid=$!
+  record_ready=1
+  _wait_for_file "$record_dir/transport.pid" || record_ready=0
+  _wait_for_marker "$record_dir/ready" || record_ready=0
+  if [[ -n $record_attached_file ]]; then
+    _wait_for_marker "$record_attached_file" || record_ready=0
+    record_wait=$((SECONDS + WAIT_DEADLINE_SECONDS))
+    until compgen -G "$record_dir/runtime/ettun.*/control.attached" >/dev/null; do
+      ((SECONDS < record_wait)) || {
+        record_ready=0
+        break
+      }
+      sleep 0.05
+    done
+  fi
+  ((record_ready == 1)) ||
+    _fail "launches ($record_case): transport reaches the stop point"
+  printf 'PHASE stop\n' >>"$record_log"
+  record_stop_seconds=$(_seconds_until_stopped_after_signal TERM "$record_pid") ||
+    record_stop_seconds=
+  [[ -n $record_stop_seconds ]] || kill -KILL "$record_pid" 2>/dev/null || true
+  record_exit=0
+  wait "$record_pid" || record_exit=$?
+  record_seconds=$(awk -v start="$record_start" -v end="$(_now)" \
+    'BEGIN { printf "%.2f", end - start }')
+  _assert_exit "launches ($record_case): preserves TERM status" 143 "$record_exit"
+  # Positive controls: an empty record would satisfy every absence below.
+  _assert_eq "launches ($record_case): records the launcher's mkfifo" 1 \
+    "$(_recorded_count "$record_log" mkfifo)"
+  _assert_eq "launches ($record_case): records worker launches" 1 \
+    "$(($(_recorded_role_count "$record_log" worker) > 0))"
+  if ((nap_bash_major >= 5)); then
+    _assert_eq "launches ($record_case): no ettun process launches sleep" "" \
+      "$(_recorded_launches "$record_log" sleep)"
+  fi
+  _assert_eq "launches ($record_case): no ettun process launches awk" "" \
+    "$(_recorded_launches "$record_log" awk)"
+  for record_tool in tr grep sed head; do
+    _assert_eq "launches ($record_case): the stop launches no $record_tool" "" \
+      "$(_recorded_launches "$record_log" "$record_tool" stop)"
+  done
+  if [[ $record_case == attached ]] && [[ -n $record_stop_seconds ]]; then
+    record_ps_stop=$(_recorded_count "$record_log" ps stop)
+    record_ps_all=$(_recorded_count "$record_log" ps)
+    if ((nap_bash_major < 5)) ||
+      _count_within_rate "$record_ps_stop" 2 "$record_stop_seconds" 1; then
+      _pass "launches (attached): the stop polls ps at most twice a second"
+    else
+      _fail "launches (attached): the stop polls ps at most twice a second ($record_ps_stop in ${record_stop_seconds}s)"
+    fi
+    if ((nap_bash_major < 5)) ||
+      _count_within_rate "$record_ps_all" 2 "$record_seconds" 4; then
+      _pass "launches (attached): the run polls ps at most twice a second"
+    else
+      _fail "launches (attached): the run polls ps at most twice a second ($record_ps_all in ${record_seconds}s)"
+    fi
+  fi
+  if compgen -G "$record_dir/runtime/ettun.*" >/dev/null; then
+    _fail "launches ($record_case): removes the runtime directory"
+  else
+    _pass "launches ($record_case): removes the runtime directory"
+  fi
+  read -r record_transport_pid <"$record_dir/transport.pid" 2>/dev/null ||
+    record_transport_pid=
+  if [[ $record_transport_pid =~ ^[0-9]+$ ]] &&
+    ! _wait_for_processes_stopped "$record_transport_pid"; then
+    _fail "launches ($record_case): transport stops"
+    kill -KILL "$record_transport_pid" 2>/dev/null || true
+  fi
+done
+
+# Until the transport's control listener binds, a refused connect costs only
+# a local syscall, so the helper retries quickly. Once a connect succeeds
+# without the handshake, each retry would open an ET channel to VIA; this
+# listener accepts and closes every connection, and the retries must slow to
+# the 0.25 s cadence.
+connect_dir="$tmp/connect-rate"
+mkdir -p "$connect_dir"
+: >"$connect_dir/connects"
+connect_limit=6
+connect_exit=0
+PATH="$bin:$test_extended_system_path" \
+  HOME="$test_home" \
+  XDG_STATE_HOME="$test_home/state" \
+  ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  ETTUN_TEST_TRANSPORT_PID="$connect_dir/transport.pid" \
+  ETTUN_TEST_CONTROL_CONNECTS="$connect_dir/connects" \
+  ETTUN_TEST_CONTROL_CONNECT_LIMIT="$connect_limit" \
+  ETTUN_TRANSPORT="$bin/closing-control-transport" \
+  bash "$SCRIPT" gateway.example 10464 service.internal 443 \
+  </dev/null >"$connect_dir/stdout" 2>"$connect_dir/stderr" || connect_exit=$?
+_assert_exit "connect rate: the transport's own exit ends the run" 0 "$connect_exit"
+_assert_eq "connect rate: the helper keeps retrying a closing listener" \
+  "$connect_limit" "$(wc -l <"$connect_dir/connects" | tr -d ' ')"
+connect_span=$(awk 'NR == 1 { first = $1 } { last = $1 } END { printf "%.2f", last - first }' \
+  "$connect_dir/connects")
+# Five retries at 0.25 s take at least 1.25 s; allow timer granularity.
+if ! _seconds_below "$connect_span" 1; then
+  _pass "connect rate: retries after a closed connect wait 0.25s"
+else
+  _fail "connect rate: retries after a closed connect wait 0.25s ($connect_limit connects in ${connect_span}s)"
+fi
+
+# The adapter (and ET below it) must never hold the nap FIFO, and the worker
+# must not touch a descriptor 6 that ettun's caller left open unless the
+# launcher replaced it with the FIFO. Give the launcher such a descriptor.
+fd_dir="$tmp/fd-listing"
+mkdir -p "$fd_dir"
+printf 'caller-line\n' >"$fd_dir/caller-fd"
+for nap_mode in "${nap_modes[@]}"; do
+  _nap_mode "$nap_mode"
+  mkdir -p "$fd_dir/runtime-$nap_mode"
+  rm -f "$fd_dir/result"
+  fd_exit=0
+  PATH="$bin:$test_extended_system_path" \
+    TMPDIR="$fd_dir/runtime-$nap_mode" \
+    HOME="$test_home" \
+    XDG_STATE_HOME="$test_home/state" \
+    ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    ETTUN_INTERNAL_NAP="$nap_env" \
+    ETTUN_TEST_FD_RESULT="$fd_dir/result" \
+    ETTUN_TRANSPORT="$bin/fd-listing-transport" \
+    bash "$SCRIPT" gateway.example 10467 service.internal 443 \
+    </dev/null >"$fd_dir/stdout" 2>"$fd_dir/stderr" 6<"$fd_dir/caller-fd" ||
+    fd_exit=$?
+  _assert_exit "adapter descriptors$nap_label: the run succeeds" 0 "$fd_exit"
+  fd_result=$(cat "$fd_dir/result" 2>/dev/null)
+  _assert_contains "adapter descriptors$nap_label: holds no nap FIFO" \
+    "held=none" "$fd_result"
+  if [[ $nap_mode == builtin ]] && ((nap_bash_major >= 5)); then
+    _assert_contains "adapter descriptors: builtin naps were enabled" \
+      "nap_on=1" "$fd_result"
+    _assert_contains "adapter descriptors: the run had one nap FIFO" \
+      "nap_fifos=1" "$fd_result"
+    _assert_contains "adapter descriptors: fd 6 is closed for the adapter" \
+      "fd6=closed" "$fd_result"
+  else
+    _assert_contains "adapter descriptors$nap_label: a caller's fd 6 arrives unread" \
+      "fd6=open:caller-line" "$fd_result"
+  fi
+  if compgen -G "$fd_dir/runtime-$nap_mode/ettun.*" >/dev/null; then
+    _fail "adapter descriptors$nap_label: a normal exit removes the runtime directory"
+  else
+    _pass "adapter descriptors$nap_label: a normal exit removes the runtime directory"
+  fi
+done
 
 echo ""
 echo "=== ettun validation and errors ==="

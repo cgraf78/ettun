@@ -103,7 +103,7 @@ The client needs:
 - the `et` client (ET 7.0 or newer), unless a custom transport adapter is
   configured;
 - `base64`, `gzip`, and one of `sha256sum`, `shasum`, or `openssl`;
-- standard Unix tools including `awk`, `od`, `ps`, `sed`, and `tee`; and
+- standard Unix tools including `od`, `ps`, `sed`, and `tee`; and
 - `ss` (preferred) or `lsof` for early detection of an occupied local port,
   plus `perl` (or, without it, `python3`, except on macOS) where available.
   Either attempts the listener's actual loopback bind, which also catches a

@@ -7,6 +7,8 @@ export NO_COLOR=1
 # The generated bootstrap refuses to run inside a multiplexer. Suites started
 # from a pane must still exercise it, and cases that need a marker set it.
 unset TMUX TMUX_PANE HERDR_ENV
+# Cases choose ettun's nap mode explicitly (see _nap_mode below).
+unset ETTUN_INTERNAL_NAP
 
 # A non-interactive shell starts an asynchronous simple command (`suite &`)
 # with SIGINT and SIGQUIT ignored, and a Bash started that way can neither
@@ -682,9 +684,11 @@ _write_stub "$bin/delayed-control-transport" \
   'token=${token%%:*}' \
   'sleep 1' \
   'python3 - "$control_port" "$ETTUN_TEST_CONTROL_TOKEN" "${ETTUN_TEST_CONTROL_READY:-}" "$token" "${ETTUN_TEST_CONTROL_ATTACHED:-}" "${ETTUN_TEST_CONTROL_EOF:-}" <<PY' \
+  'import os' \
   'import socket' \
   'import signal' \
   'import sys' \
+  'import time' \
   'signal.signal(signal.SIGINT, lambda _signum, _frame: sys.exit(130))' \
   'signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})' \
   '# Like ET, fall back to ::1 if a socket claimed 127.0.0.1 after the probe.' \
@@ -722,7 +726,9 @@ _write_stub "$bin/delayed-control-transport" \
   'with connection:' \
   '    with open(sys.argv[2], "wb") as output:' \
   '        output.write(received)' \
-  '    if received == expected_stop:' \
+  '    # ETTUN_TEST_CONTROL_SILENT keeps a stop request unacknowledged, like a' \
+  '    # supervisor that ET can no longer reach.' \
+  '    if received == expected_stop and not os.environ.get("ETTUN_TEST_CONTROL_SILENT"):' \
   '        connection.sendall(f"ETTUN_STOPPED:{sys.argv[4]}\n".encode())' \
   '    elif received == expected_attach:' \
   '        connection.sendall(f"ETTUN_ATTACHED:{sys.argv[4]}\n".encode())' \
@@ -745,6 +751,92 @@ _write_stub "$bin/delayed-control-transport" \
   'if sys.argv[6]:' \
   '    open(sys.argv[6], "wb").close()' \
   'server.close()' \
+  '# Optionally keep running after the control EOF, as ET does while it' \
+  '# finishes its own shutdown, so a case can observe the stop poll.' \
+  'linger = float(os.environ.get("ETTUN_TEST_CONTROL_LINGER", "0"))' \
+  'if linger:' \
+  '    time.sleep(linger)' \
+  'PY'
+# Accepts each control connection and closes it at once, the way ET's local
+# listener behaves while nothing on VIA accepts the forwarded channel yet. Each
+# accept appends a monotonic timestamp to ETTUN_TEST_CONTROL_CONNECTS; after
+# ETTUN_TEST_CONTROL_CONNECT_LIMIT accepts the transport exits successfully.
+_write_stub "$bin/closing-control-transport" \
+  "$publish_file_function" \
+  'publish_file "$ETTUN_TEST_TRANSPORT_PID" "$$"' \
+  'mapping=$2' \
+  'control_mapping=${mapping#*,}' \
+  'control_port=${control_mapping%%:*}' \
+  'exec python3 - "$control_port" <<PY' \
+  'import os' \
+  'import socket' \
+  'import sys' \
+  'import time' \
+  '# Like ET, fall back to ::1 if a socket claimed 127.0.0.1 after the probe.' \
+  'try:' \
+  '    server = socket.socket()' \
+  '    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)' \
+  '    server.bind(("127.0.0.1", int(sys.argv[1])))' \
+  'except OSError:' \
+  '    server.close()' \
+  '    server = socket.socket(socket.AF_INET6)' \
+  '    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)' \
+  '    server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)' \
+  '    server.bind(("::1", int(sys.argv[1])))' \
+  'server.listen(4)' \
+  'server.settimeout(float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20")))' \
+  'limit = int(os.environ.get("ETTUN_TEST_CONTROL_CONNECT_LIMIT", "6"))' \
+  'with open(os.environ["ETTUN_TEST_CONTROL_CONNECTS"], "a", encoding="utf-8") as log:' \
+  '    for _ in range(limit):' \
+  '        connection, _ = server.accept()' \
+  '        log.write(f"{time.monotonic():.3f}\\n")' \
+  '        log.flush()' \
+  '        connection.close()' \
+  'server.close()' \
+  'PY'
+# Records which descriptors the adapter inherited, then exits successfully:
+# whether fd 6 is open (with the first line read from it, so a caller's
+# descriptor proves it arrived unread), how many nap FIFOs exist below
+# TMPDIR's run directories, which inherited descriptors (if any) refer to
+# one, and whether the launcher had enabled builtin naps (nap.on).
+_write_stub "$bin/fd-listing-transport" \
+  'fd6=closed' \
+  'if { : <&6; } 2>/dev/null; then' \
+  '  # Never read a FIFO here: an inherited nap FIFO would block forever.' \
+  '  if [[ -p /dev/fd/6 ]]; then' \
+  '    fd6=open:fifo' \
+  '  else' \
+  '    fd6_line=' \
+  '    IFS= read -r fd6_line <&6 || true' \
+  '    fd6="open:$fd6_line"' \
+  '  fi' \
+  'fi' \
+  'exec python3 - "$fd6" "$ETTUN_TEST_FD_RESULT" <<PY' \
+  'import glob' \
+  'import os' \
+  'import sys' \
+  'fd6, result = sys.argv[1:]' \
+  'runs = glob.glob(os.path.join(os.environ["TMPDIR"], "ettun.*"))' \
+  'naps = set()' \
+  'for run in runs:' \
+  '    try:' \
+  '        info = os.stat(os.path.join(run, "nap.fifo"))' \
+  '    except OSError:' \
+  '        continue' \
+  '    naps.add((info.st_dev, info.st_ino))' \
+  'held = []' \
+  'for name in os.listdir("/dev/fd"):' \
+  '    try:' \
+  '        info = os.fstat(int(name))' \
+  '    except (OSError, ValueError):' \
+  '        continue' \
+  '    if (info.st_dev, info.st_ino) in naps:' \
+  '        held.append(name)' \
+  'nap_on = any(os.path.exists(os.path.join(run, "nap.on")) for run in runs)' \
+  'held_text = ",".join(sorted(held)) or "none"' \
+  'with open(result + ".tmp", "w", encoding="utf-8") as output:' \
+  '    output.write(f"fd6={fd6}\\nnap_fifos={len(naps)}\\nheld={held_text}\\nnap_on={int(nap_on)}\\n")' \
+  'os.replace(result + ".tmp", result)' \
   'PY'
 _write_stub "$bin/dropping-control-transport" \
   "$publish_file_function" \
@@ -1046,4 +1138,111 @@ PY
 # Succeed when the decimal SECONDS is below LIMIT seconds.
 _seconds_below() {
   awk -v seconds="$1" -v limit="$2" 'BEGIN { exit !(seconds + 0 < limit + 0) }'
+}
+
+# ettun waits with builtin naps (a timed read on a private FIFO) where Bash
+# allows it and falls back to `sleep` elsewhere. Cases whose signal handling
+# depends on how ettun waits run in both modes through ettun's hidden
+# ETTUN_INTERNAL_NAP=sleep switch. _nap_mode sets nap_env for the ettun
+# environment and nap_label for case names.
+nap_modes=(builtin sleep)
+_nap_mode() {
+  nap_env='' nap_label=''
+  if [[ $1 == sleep ]]; then
+    nap_env=sleep nap_label=' [sleep naps]'
+  fi
+}
+# Builtin naps need Bash 5; an older Bash takes the sleep path in both modes.
+nap_bash_major=$(PATH="$bin:$test_extended_system_path" bash -c 'printf %s "${BASH_VERSINFO[0]}"')
+
+# Exec recorder. Put recorder_bin first on ettun's PATH and set
+# ETTUN_TEST_RECORD_LOG: each recorded tool appends "PPID ROLE TOOL ARGS"
+# and then execs the tool the fixture PATH would have run. ROLE comes from
+# the parent's argv: "worker" for the transport worker, "ettun" for the
+# launcher, its control helper subshell, and their command substitutions,
+# "other" for the adapter and everything below it. A case appends
+# "PHASE NAME" lines to the log to split it into phases.
+recorder_bin="$tmp/recorder-bin"
+mkdir -p "$recorder_bin"
+printf -v recorder_script_q '%q' "$SCRIPT"
+for recorded_tool in awk base64 cat chmod gzip grep head lsof mkdir mkfifo \
+  mktemp mv od openssl perl ps rm rmdir sed sha256sum shasum sleep ss tee tr \
+  wc; do
+  recorded_real=$(PATH="$bin:$test_extended_system_path" type -P "$recorded_tool") ||
+    continue
+  printf -v recorded_real_q '%q' "$recorded_real"
+  _write_stub "$recorder_bin/$recorded_tool" \
+    "real_tool=$recorded_real_q" \
+    "real_ps=$real_ps_q" \
+    "ettun_script=$recorder_script_q" \
+    'if [[ -n "${ETTUN_TEST_RECORD_LOG:-}" ]]; then' \
+    '  # Read /proc where it exists: a ps per recorded launch would slow the' \
+    '  # polls being measured.' \
+    '  parent=' \
+    '  if [[ -r /proc/$PPID/cmdline ]]; then' \
+    '    while IFS= read -r -d "" parent_arg; do' \
+    '      parent+=" $parent_arg"' \
+    '    done </proc/$PPID/cmdline' \
+    '    parent+=" "' \
+    '  else' \
+    '    parent=$("$real_ps" -ww -o args= -p "$PPID" 2>/dev/null </dev/null)' \
+    '  fi' \
+    '  case $parent in' \
+    '    *" --ettun-transport-worker "*) role=worker ;;' \
+    '    *"$ettun_script"*) role=ettun ;;' \
+    '    *) role=other ;;' \
+    '  esac' \
+    '  printf "%s %s %s %s\n" "$PPID" "$role" "${0##*/}" "$*" >>"$ETTUN_TEST_RECORD_LOG"' \
+    'fi' \
+    'exec "$real_tool" "$@"'
+done
+
+# Print the recorded launches of TOOL by ettun's own processes (roles ettun
+# and worker), optionally only those after the "PHASE NAME" line.
+_recorded_launches() {
+  local record="$1" tool="$2" phase="${3:-}" in_phase=1 ppid role name args
+
+  [[ -z "$phase" ]] || in_phase=0
+  while read -r ppid role name args; do
+    if [[ $ppid == PHASE ]]; then
+      [[ $role != "$phase" ]] || in_phase=1
+      continue
+    fi
+    ((in_phase == 1)) || continue
+    [[ $name == "$tool" && ($role == ettun || $role == worker) ]] || continue
+    printf '%s %s %s %s\n' "$ppid" "$role" "$name" "$args"
+  done <"$record"
+}
+
+# Print how many launches the record holds from processes of ROLE, so a case
+# can prove the recorder classified ettun's own processes at all.
+_recorded_role_count() {
+  local record="$1" wanted="$2" ppid role name args count=0
+
+  while read -r ppid role name args; do
+    [[ $ppid != PHASE && $role == "$wanted" ]] || continue
+    count=$((count + 1))
+  done <"$record"
+  printf '%s\n' "$count"
+}
+
+_recorded_count() {
+  local launches
+  launches=$(_recorded_launches "$@")
+  [[ -n "$launches" ]] || {
+    printf '0\n'
+    return
+  }
+  printf '%s\n' "$launches" | wc -l | tr -d ' '
+}
+
+# Print the current wall-clock time in decimal seconds.
+_now() {
+  "$test_python" -c 'import time; print(f"{time.time():.3f}")'
+}
+
+# Succeed when COUNT <= RATE * SECONDS + SLACK.
+_count_within_rate() {
+  awk -v count="$1" -v rate="$2" -v seconds="$3" -v slack="$4" \
+    'BEGIN { exit !(count + 0 <= rate * seconds + slack) }'
 }
