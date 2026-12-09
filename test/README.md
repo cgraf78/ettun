@@ -113,7 +113,11 @@ A static check in `ettun-collision-test` fails on literal deadlines in the
 test tree (`monotonic() + N`, `timeout=N`, `read -t N`, `SECONDS + N`,
 sleeps or socket timeouts of half a second or more, and counted polls such as
 `for _ in {1..N}` or `while ((n < N))` whose body sleeps), so new waits must
-use those values too.
+use those values too. It also rejects a bare `wait "$pid"`, which has no
+deadline at all: reap background jobs with the fixture's `_reap PID LABEL
+[LOG...]`, which waits out the shared bound, then fails the case, prints the
+job's process tree and the tail of each log, and kills the tree. Only a wait
+right after a `kill -KILL` of the same PID may stay bare.
 
 Local runs invoke ShellCheck when it is installed. Shared CI sets
 `ETTUN_SKIP_SHELLCHECK=1` for the behavioral matrix because its separate

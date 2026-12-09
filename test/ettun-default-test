@@ -271,7 +271,7 @@ PY
 
 _stop_port_occupier() {
   : >"$occupy_stop"
-  wait "$occupier_pid" 2>/dev/null || true
+  _reap "$occupier_pid" "port occupier" || true
 }
 
 # Run ettun with the losing-transport stub in ROLE, after starting an
@@ -380,7 +380,7 @@ PY
     _fail "$label: holder binds a loopback listener"
   fi
   kill "$held_port_pid" 2>/dev/null || true
-  wait "$held_port_pid" 2>/dev/null || true
+  _reap "$held_port_pid" "$label: listener holder" || true
 
   # A listener whose accept queue is full drops new SYNs. ettun cannot tell
   # it from a closing connection (a documented limitation, exit 75), but it
@@ -443,7 +443,7 @@ PY
     _fail "$label: holder fills a loopback accept queue"
   fi
   kill "$full_queue_pid" 2>/dev/null || true
-  wait "$full_queue_pid" 2>/dev/null || true
+  _reap "$full_queue_pid" "$label: accept-queue holder" || true
 
   # Linux rejects a SO_REUSEADDR bind over an outgoing TIME-WAIT that did not
   # set SO_REUSEADDR; BSD and macOS allow it. Compare with a real bind so the
@@ -1114,7 +1114,7 @@ PY
       _fail "snapshot: holder binds a ::1 listener"
     fi
     kill "$holder_pid" 2>/dev/null || true
-    wait "$holder_pid" 2>/dev/null || true
+    _reap "$holder_pid" "snapshot: ::1 listener holder" || true
   fi
 
   # The bind-probe cases again on the no-ss PATH: their verdicts must not
@@ -2043,7 +2043,8 @@ if ! _wait_for_processes_stopped "$mixed_supervisor_pid"; then
   kill -KILL "$mixed_supervisor_pid" 2>/dev/null || true
 fi
 mixed_exit=0
-wait "$mixed_supervisor_pid" || mixed_exit=$?
+_reap "$mixed_supervisor_pid" "mixed supervisor" "$tmp/remote.stderr" ||
+  mixed_exit=$?
 _assert_exit "mixed supervisor: authenticated stop succeeds" 0 "$mixed_exit"
 if _wait_for_processes_stopped "$mixed_local_pid" "$mixed_local_child_pid" \
   "$mixed_reverse_pid" "$mixed_reverse_child_pid"; then
@@ -2089,7 +2090,8 @@ if ! _wait_for_processes_stopped "$mixed_collision_pid"; then
   _report_remote_timeout "mixed reverse collision" "$mixed_collision_pid"
   kill -KILL "$mixed_collision_pid" 2>/dev/null || true
 fi
-wait "$mixed_collision_pid" || mixed_collision_exit=$?
+_reap "$mixed_collision_pid" "mixed reverse collision: supervisor" \
+  "$tmp/remote.stderr" || mixed_collision_exit=$?
 _assert_exit "mixed reverse collision: fixed listener failure is fatal" \
   73 "$mixed_collision_exit"
 _assert_contains "mixed reverse collision: failure is tokenized" \
@@ -2152,7 +2154,8 @@ if ! _wait_for_processes_stopped "$reverse_only_pid"; then
   kill -KILL "$reverse_only_pid" 2>/dev/null || true
 fi
 reverse_only_exit=0
-wait "$reverse_only_pid" || reverse_only_exit=$?
+_reap "$reverse_only_pid" "reverse-only supervisor" "$tmp/remote.stderr" ||
+  reverse_only_exit=$?
 _assert_exit "reverse-only supervisor: authenticated stop succeeds" \
   0 "$reverse_only_exit"
 if [[ ! -e $remote_state ]]; then
@@ -2349,7 +2352,8 @@ PY
     bootstrap_reply=$(_bootstrap_exchange "" "$tmp/decoder.stderr") ||
       bootstrap_status=$?
     if ((bootstrap_status == 3)); then
-      wait "$decoder_pid" 2>/dev/null || true
+      _reap "$decoder_pid" "remote bootstrap: decoder" "$tmp/decoder.stderr" ||
+        true
       continue
     fi
     decoder_started=1
@@ -2372,7 +2376,8 @@ PY
     _fail "remote bootstrap authentication: rejects a same-size altered payload before decoding"
   fi
   _bootstrap_exchange "$transport_remote_payload" >/dev/null
-  wait "$decoder_pid" || decoder_exit=$?
+  _reap "$decoder_pid" "remote bootstrap: decoder" "$tmp/decoder.stderr" ||
+    decoder_exit=$?
   decoder_output=$(cat "$tmp/decoder.stdout" "$tmp/decoder.stderr")
   _assert_exit "remote decoder failure: preserves an actionable status" 127 "$decoder_exit"
   _assert_contains "remote decoder failure: emits a tokenized fatal marker" \
@@ -2460,13 +2465,14 @@ else
 fi
 if [[ -n "$startup_lock_holder" ]]; then
   : >"$startup_lock_release"
-  wait "$startup_lock_holder" 2>/dev/null || true
+  _reap "$startup_lock_holder" "remote startup lock: holder" || true
 fi
 if _wait_for_file "$remote_owner"; then
   _pass "remote supervisor: reclaims an incomplete owner and publishes state"
 else
   _fail "remote supervisor: reclaims an incomplete owner and publishes state"
-  wait "$remote_pid" 2>/dev/null || true
+  _reap "$remote_pid" "remote supervisor: incomplete-owner reclaim" \
+    "$tmp/remote.stderr" "$remote_log" || true
   rm -f "$remote_owner" "$remote_state/control" \
     "$remote_fifos/$control_remote_port" "$remote_fifos/$stop_remote_port"
   rmdir "$remote_state" 2>/dev/null || true
@@ -2537,7 +2543,8 @@ if ! _wait_for_processes_stopped "$remote_pid"; then
   _report_remote_timeout "held attachment stop" "$remote_pid"
   kill -KILL "$remote_pid" 2>/dev/null || true
 fi
-wait "$remote_pid" || remote_exit=$?
+_reap "$remote_pid" "remote supervisor: held attachment" "$tmp/remote.stderr" ||
+  remote_exit=$?
 exec 9>&-
 _assert_exit "remote supervisor: reclaim listener stops a held attachment" \
   0 "$remote_exit"
@@ -2578,7 +2585,8 @@ killed_control_state=$(ps -o stat= -p "$remote_pid" 2>/dev/null || true)
 if [[ -n "$killed_control_state" && "$killed_control_state" != *Z* ]]; then
   kill -TERM "$remote_pid" 2>/dev/null || true
 fi
-wait "$remote_pid" || killed_control_exit=$?
+_reap "$remote_pid" "remote control death: supervisor" "$tmp/remote.stderr" ||
+  killed_control_exit=$?
 _assert_exit "remote control death: exits instead of hanging without a marker" \
   75 "$killed_control_exit"
 # No listener error precedes this marker, so it must start its own line even
@@ -2608,7 +2616,8 @@ _wait_for_line_containing "$remote_log" "control $control_remote_port" ||
   _fail "remote replacement: first control listener is armed"
 kill -KILL "$first_remote_pid" 2>/dev/null || true
 first_exit=0
-wait "$first_remote_pid" 2>/dev/null || first_exit=$?
+_reap "$first_remote_pid" "remote replacement: first supervisor" ||
+  first_exit=$?
 _assert_exit "remote replacement: observes an untrappable supervisor death" 137 "$first_exit"
 if ! _process_has_stopped "$first_relay_pid"; then
   _pass "remote replacement: reproduces the orphaned relay before reclaim"
@@ -2649,7 +2658,8 @@ if ! _wait_for_processes_stopped "$replacement_pid"; then
   _report_remote_timeout "replacement stop" "$replacement_pid"
   kill -KILL "$replacement_pid" 2>/dev/null || true
 fi
-wait "$replacement_pid" || true
+_reap "$replacement_pid" "remote replacement: replacement supervisor" \
+  "$tmp/remote.stderr" || true
 rm -f "$remote_fifos/$control_remote_port" "$remote_fifos/$stop_remote_port" \
   "$remote_fifos/$replacement_control" "$remote_fifos/$replacement_stop"
 
@@ -2707,7 +2717,8 @@ print(stopped)
 PY
     ) || control_stop_status=$?
     control_stop_exit=0
-    wait "$control_stop_pid" || control_stop_exit=$?
+    _reap "$control_stop_pid" "remote pre-attachment stop: supervisor" \
+      "$tmp/control-stop.stderr" || control_stop_exit=$?
     ((control_stop_status == 3)) || break
   done
   _assert_contains "remote pre-attachment stop: advertises the control role" \
@@ -2851,7 +2862,8 @@ if ! _wait_for_processes_stopped "$integer_supervisor_pid"; then
   kill -KILL "$integer_supervisor_pid" 2>/dev/null || true
 fi
 integer_exit=0
-wait "$integer_supervisor_pid" || integer_exit=$?
+_reap "$integer_supervisor_pid" "integer-only sleep: supervisor" \
+  "$tmp/remote.stderr" || integer_exit=$?
 _assert_exit "integer-only sleep: authenticated stop succeeds" 0 "$integer_exit"
 _assert_eq "integer-only sleep: only the capability probe asks for a fraction" \
   "rejected 0.01" "$(cat "$integer_sleep_log" 2>/dev/null)"
@@ -2897,7 +2909,8 @@ for order_listener in stop control; do
   if [[ ! $order_listener_pid =~ ^[0-9]+$ ]]; then
     _fail "wake ordering ($order_listener): listener starts"
     kill -KILL "$order_supervisor_pid" 2>/dev/null || true
-    wait "$order_supervisor_pid" 2>/dev/null || true
+    _reap "$order_supervisor_pid" "wake ordering ($order_listener): supervisor" ||
+      true
     continue
   fi
   printf '%s\n' "$order_listener_pid" >"$order_zombies"
@@ -2938,7 +2951,8 @@ for order_listener in stop control; do
     kill -KILL "$order_supervisor_pid" 2>/dev/null || true
   fi
   order_exit=0
-  wait "$order_supervisor_pid" || order_exit=$?
+  _reap "$order_supervisor_pid" "wake ordering ($order_listener): supervisor" \
+    "$tmp/remote.stderr" || order_exit=$?
   _assert_exit "wake ordering ($order_listener): supervisor then stops cleanly" \
     0 "$order_exit"
   _assert_not_contains "wake ordering ($order_listener): reports no retry" \
@@ -3213,7 +3227,8 @@ if command -v flock >/dev/null 2>&1; then
         kill -KILL "$drain_supervisor_pid" 2>/dev/null || true
       fi
       drain_exit=0
-      wait "$drain_supervisor_pid" || drain_exit=$?
+      _reap "$drain_supervisor_pid" "remote drain ($drain_relay): supervisor" \
+        "$tmp/drain.stderr" || drain_exit=$?
       ((drain_status == 3)) || break
     done
     if ((drain_status == 0)) && _seconds_below "$drain_seconds" "$drain_bound"; then
