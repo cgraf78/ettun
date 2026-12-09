@@ -13,7 +13,8 @@ load measurements.
   to replace a non-symlink destination, and a working published command.
 - `ettun-collision-test` covers retry classification, transport failures,
   provider-assigned port palettes, single-invocation adapters, client identity,
-  validation, signal forwarding, parent death, and process-tree cleanup.
+  validation, signal forwarding, stop latency before and after attachment,
+  parent death, and process-tree cleanup.
 - `ettun-custom-test` covers the legacy and capability-negotiated adapter
   contracts, worker status publication, pseudo-terminal authentication,
   Ctrl-C/Ctrl-Z behavior, and the foreground handoff between launcher and
@@ -32,11 +33,17 @@ load measurements.
   Cases that run real listeners on generated ports retry with a fresh launch
   when the supervisor's own collision marker shows host traffic took a port,
   and the losing-transport cases retry with fresh ports when the stub reports
-  that host traffic already held a port the scenario needed.
+  that host traffic already held a port the scenario needed. The supervisor's
+  poll bounds are checked with logging `sleep` stubs that accept or reject
+  fractional seconds; a `ps` stub holds it in a listener's wait while a wake
+  arrives; and, with each available real relay, the control handler's wake
+  and the drain after an attached stream closes are checked end to end.
 - `ettun-fixture.sh` creates isolated command stubs and shared transport
   fixtures. It is sourced by the suites and is not an independent entrypoint.
   Its `perl` stub keeps most cases on the stubbed socket-table checks so
-  fixed fixture ports do not depend on the host's real sockets. When a
+  fixed fixture ports do not depend on the host's real sockets. Its
+  stretched `sleep` turns any one-second poll left on a stop path into a
+  failure rather than a lucky pass. When a
   caller starts a suite with SIGINT and SIGQUIT ignored, as a script's
   `suite &` does, the fixture re-executes it with default dispositions so
   the terminal Ctrl-C cases stay meaningful.

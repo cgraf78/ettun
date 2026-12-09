@@ -558,6 +558,80 @@ else
   kill -KILL "$dropping_transport_pid" 2>/dev/null || true
 fi
 
+# Stopping must finish soon after ET exits, inside the short stop bound a
+# supervising caller allows; polling ET's exit every second used to cost up
+# to a second per stop and pushed callers into a forced second signal. The
+# stretched `sleep 1` makes any remaining 1 s poll on these paths blow the
+# bound instead of passing by luck. Arm it only once the transport stub has
+# finished its own startup `sleep 1`.
+drain_bound=$((2 * ETTUN_TEST_TIME_SCALE))
+for drain_case in attached pre-attachment; do
+  drain_dir="$tmp/drain-$drain_case"
+  mkdir -p "$drain_dir"
+  mkdir -p "$drain_dir/runtime"
+  drain_attached_file=
+  [[ $drain_case != attached ]] || drain_attached_file="$drain_dir/attached"
+  PATH="$stretch_bin:$bin:$test_extended_system_path" \
+    TMPDIR="$drain_dir/runtime" \
+    HOME="$test_home" \
+    XDG_STATE_HOME="$test_home/state" \
+    ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    ETTUN_TEST_STRETCH_ARM="$drain_dir/arm" \
+    ETTUN_TEST_STRETCH_MARKER="$drain_dir/stretched" \
+    ETTUN_TEST_TRANSPORT_PID="$drain_dir/transport.pid" \
+    ETTUN_TEST_CONTROL_TOKEN="$drain_dir/token" \
+    ETTUN_TEST_CONTROL_READY="$drain_dir/ready" \
+    ETTUN_TEST_CONTROL_ATTACHED="$drain_attached_file" \
+    ETTUN_TRANSPORT="$bin/delayed-control-transport" \
+    bash "$SCRIPT" gateway.example 10449 service.internal 443 \
+    </dev/null >"$drain_dir/stdout" 2>"$drain_dir/stderr" &
+  drain_tunnel_pid=$!
+  drain_ready=1
+  _wait_for_file "$drain_dir/transport.pid" || drain_ready=0
+  _wait_for_marker "$drain_dir/ready" || drain_ready=0
+  if [[ -n $drain_attached_file ]]; then
+    _wait_for_marker "$drain_attached_file" || drain_ready=0
+    # A stop takes the attached path once the helper publishes attachment.
+    drain_wait=$((SECONDS + WAIT_DEADLINE_SECONDS))
+    until compgen -G "$drain_dir/runtime/ettun.*/control.attached" >/dev/null; do
+      ((SECONDS < drain_wait)) || {
+        drain_ready=0
+        break
+      }
+      sleep 0.05
+    done
+  fi
+  if ((drain_ready == 0)); then
+    _fail "stop latency ($drain_case): transport reaches the stop point"
+    kill -KILL "$drain_tunnel_pid" 2>/dev/null || true
+  fi
+  read -r drain_transport_pid <"$drain_dir/transport.pid" || true
+  : >"$drain_dir/arm"
+  drain_seconds=
+  drain_seconds=$(_seconds_until_stopped_after_signal TERM "$drain_tunnel_pid") ||
+    drain_seconds=
+  drain_exit=0
+  if [[ -z $drain_seconds ]]; then
+    kill -KILL "$drain_tunnel_pid" 2>/dev/null || true
+  fi
+  wait "$drain_tunnel_pid" || drain_exit=$?
+  _assert_exit "stop latency ($drain_case): preserves TERM status" 143 "$drain_exit"
+  if [[ -n $drain_seconds ]] && _seconds_below "$drain_seconds" "$drain_bound"; then
+    _pass "stop latency ($drain_case): exits within ${drain_bound}s of TERM"
+  else
+    _fail "stop latency ($drain_case): exits within ${drain_bound}s of TERM (took ${drain_seconds:-too long})"
+  fi
+  if [[ $drain_case == pre-attachment ]]; then
+    _assert_contains "stop latency (pre-attachment): uses the authenticated stop" \
+      "ETTUN_STOP:" "$(cat "$drain_dir/token" 2>/dev/null)"
+  fi
+  if [[ "$drain_transport_pid" =~ ^[0-9]+$ ]] &&
+    ! _wait_for_processes_stopped "$drain_transport_pid"; then
+    _fail "stop latency ($drain_case): transport stops"
+    kill -KILL "$drain_transport_pid" 2>/dev/null || true
+  fi
+  _kill_stretched_sleeps "$drain_dir/stretched"
+done
 terminal_transport_pid_file="$tmp/terminal-transport.pid"
 terminal_control_token_file="$tmp/terminal-control.token"
 terminal_control_ready_file="$tmp/terminal-control.ready"

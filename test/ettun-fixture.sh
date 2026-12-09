@@ -986,3 +986,64 @@ _wait_for_processes_stopped() {
     sleep 0.1
   done
 }
+
+# Drain-latency cases must fail deterministically when a stop path still
+# depends on a 1 s poll, not merely when that poll's phase happens to be
+# unlucky. This sleep stretches exactly `sleep 1` far past every bound, so
+# only a wake or a short poll can end such a wait in time. Each stretched
+# sleep publishes its PID (exec keeps it) to ETTUN_TEST_STRETCH_MARKER, and
+# ETTUN_TEST_STRETCH_ARM, when set, stretches only once that file exists.
+stretch_bin="$tmp/stretch-bin"
+mkdir -p "$stretch_bin"
+_write_stub "$stretch_bin/sleep" \
+  'if [[ $# -eq 1 && $1 == 1 ]] &&' \
+  '  [[ -z ${ETTUN_TEST_STRETCH_ARM:-} || -e $ETTUN_TEST_STRETCH_ARM ]]; then' \
+  '  [[ -z ${ETTUN_TEST_STRETCH_MARKER:-} ]] ||' \
+  '    printf "%s\n" "$$" >>"$ETTUN_TEST_STRETCH_MARKER"' \
+  "  exec $real_sleep_q \"\$((3 * \${ETTUN_TEST_WAIT_SECONDS:-20}))\"" \
+  'fi' \
+  "exec $real_sleep_q \"\$@\""
+
+# Kill the stretched sleeps a failed drain case left behind, by recorded PID.
+_kill_stretched_sleeps() {
+  local marker="$1" pid
+  [[ -r "$marker" ]] || return 0
+  while read -r pid; do
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -KILL "$pid" 2>/dev/null || true
+  done <"$marker"
+}
+
+# Send SIGNAL to PID and print how many seconds pass until it has stopped
+# (gone or a zombie). Fails after the shared wait bound.
+_seconds_until_stopped_after_signal() {
+  "$test_python" - "$1" "$2" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+
+name, pid = sys.argv[1], int(sys.argv[2])
+wait = float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20"))
+start = time.monotonic()
+os.kill(pid, getattr(signal, f"SIG{name}"))
+while True:
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).stdout.strip()
+    if not state or "Z" in state:
+        break
+    if time.monotonic() - start >= wait:
+        sys.exit(1)
+    time.sleep(0.02)
+print(f"{time.monotonic() - start:.2f}")
+PY
+}
+
+# Succeed when the decimal SECONDS is below LIMIT seconds.
+_seconds_below() {
+  awk -v seconds="$1" -v limit="$2" 'BEGIN { exit !(seconds + 0 < limit + 0) }'
+}

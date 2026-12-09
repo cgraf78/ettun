@@ -898,6 +898,14 @@ _assert_contains "default launch: authenticates the exact bootstrap payload" \
   "sha256sum" "$transport_remote_command"
 _assert_contains "default launch: bounds unauthenticated bootstrap input" \
   "ulimit -f" "$transport_remote_command"
+# The control handler wakes the supervisor only when the supervisor's
+# command line names the attempt token, which holds because the bootstrap runs
+# it from a token-named staging path. Without that, stops fall back to polls.
+for bootstrap_fragment in 'b=${TMPDIR:-/tmp}/ettun-bootstrap.$t;' 's=$b/s;' \
+  '/bin/sh "$s";'; do
+  _assert_contains "default launch: runs the supervisor from a token-named path ($bootstrap_fragment)" \
+    "$bootstrap_fragment" "$transport_remote_command"
+done
 _assert_contains "default launch: gives an abandoned bootstrap a deadline" \
   "bootstrap-timeout" "$transport_remote_command"
 _assert_contains "default launch: identifies the bootstrap listener before upload" \
@@ -1343,10 +1351,12 @@ _write_stub "$remote_bin/socat" \
   'port=${peer##*:}' \
   'source "${0%/*}/relay-action" send "$port"'
 
+# remote_path_prefix, when set, puts extra stubs ahead of the relay fixture.
+remote_path_prefix=
 _start_remote_supervisor() {
   local command="$1" control_port="$2" stop_port="$3"
   mkfifo "$remote_fifos/$control_port" "$remote_fifos/$stop_port"
-  PATH="$remote_bin:$test_system_path" \
+  PATH="${remote_path_prefix:+$remote_path_prefix:}$remote_bin:$test_system_path" \
     XDG_CACHE_HOME="$remote_cache" \
     ETTUN_REMOTE_FIFO_DIR="$remote_fifos" \
     ETTUN_REMOTE_DATA_PID="$tmp/remote-data.pid" \
@@ -2176,6 +2186,509 @@ PY
   fi
 else
   printf '  SKIP: real supervisor stop check requires local flock and socat or Nmap Ncat\n'
+fi
+
+# The supervisor polls in tenths only where sleep accepts a fraction, and
+# counts each bounded wait in polls, so its wall-clock bounds hold either way.
+# These stubs never really sleep: they log each request so the cases can add
+# up the time a bounded wait asked for, without spending it.
+poll_bin="$tmp/poll-bin"
+poll_cache="$tmp/poll-cache"
+poll_sleep_log="$tmp/poll-sleep.log"
+mkdir -p "$poll_bin"
+_write_stub "$poll_bin/sleep" \
+  'if [[ ${ETTUN_TEST_SLEEP_INTEGER_ONLY:-0} == 1 && ! $1 =~ ^[0-9]+$ ]]; then' \
+  '  printf "rejected %s\n" "$1" >>"$ETTUN_TEST_SLEEP_LOG"' \
+  '  printf "sleep: invalid time interval: %s\n" "$1" >&2' \
+  '  exit 1' \
+  'fi' \
+  'printf "ok %s\n" "$1" >>"$ETTUN_TEST_SLEEP_LOG"'
+_write_stub "$poll_bin/flock" 'exit "${ETTUN_TEST_FLOCK_EXIT:-0}"'
+# The replacement's stop request to a prior owner goes nowhere.
+_write_stub "$poll_bin/socat" 'exit 1'
+_capture_default_launch 10462
+poll_command=$decoded_remote_command
+poll_token=$(sed -n 's/^ettun_token=//p' <<<"$poll_command")
+poll_state="$poll_cache/ettun/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-10462"
+
+# Print "SECONDS POLLS" for the logged sleeps after the capability probe.
+_poll_sleep_total() {
+  awk 'NR > 1 && $1 == "ok" { total += $2; polls++ }
+    END { printf "%g %d\n", total, polls }' "$poll_sleep_log"
+}
+
+for poll_mode in fractional integer-only; do
+  poll_integer_only=0
+  poll_probe="ok 0.01"
+  poll_interval=0.1
+  poll_hz=10
+  if [[ $poll_mode == integer-only ]]; then
+    poll_integer_only=1
+    poll_probe="rejected 0.01"
+    poll_interval=1
+    poll_hz=1
+  fi
+
+  # A held same-key startup lock is waited out for twelve seconds.
+  rm -rf "$poll_cache"
+  : >"$poll_sleep_log"
+  poll_exit=0
+  poll_output=$(PATH="$poll_bin:$test_system_path" HOME="$tmp" \
+    XDG_CACHE_HOME="$poll_cache" ETTUN_TEST_SLEEP_LOG="$poll_sleep_log" \
+    ETTUN_TEST_SLEEP_INTEGER_ONLY="$poll_integer_only" ETTUN_TEST_FLOCK_EXIT=1 \
+    sh -c "$poll_command" 2>&1) || poll_exit=$?
+  _assert_exit "poll bounds ($poll_mode): a held startup lock fails" 73 "$poll_exit"
+  _assert_contains "poll bounds ($poll_mode): reports the startup lock" \
+    "ETTUN_FATAL:$poll_token:73:startup-lock" "$poll_output"
+  _assert_eq "poll bounds ($poll_mode): probes sleep once" \
+    "$poll_probe" "$(sed -n 1p "$poll_sleep_log")"
+  _assert_eq "poll bounds ($poll_mode): startup lock wait keeps 12 s" \
+    "12 $((12 * poll_hz))" "$(_poll_sleep_total)"
+  _assert_eq "poll bounds ($poll_mode): startup lock polls every ${poll_interval}s" \
+    "ok $poll_interval" "$(sed 1d "$poll_sleep_log" | sort -u)"
+
+  # A prior owner that stays live is waited on for five seconds.
+  rm -rf "$poll_cache"
+  mkdir -p "$poll_state"
+  # The suite's own shell stands in for the live prior supervisor.
+  printf '%s 49999 %s 0 49998 49997 0 0 0 0\n' \
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb "$$" >"$poll_state/owner"
+  : >"$poll_sleep_log"
+  poll_exit=0
+  poll_output=$(PATH="$poll_bin:$test_system_path" HOME="$tmp" \
+    XDG_CACHE_HOME="$poll_cache" ETTUN_TEST_SLEEP_LOG="$poll_sleep_log" \
+    ETTUN_TEST_SLEEP_INTEGER_ONLY="$poll_integer_only" \
+    sh -c "$poll_command" 2>&1) || poll_exit=$?
+  _assert_exit "poll bounds ($poll_mode): a live prior owner is kept" 73 "$poll_exit"
+  _assert_contains "poll bounds ($poll_mode): reports the stale owner" \
+    "ETTUN_FATAL:$poll_token:73:stale-owner" "$poll_output"
+  _assert_eq "poll bounds ($poll_mode): prior owner wait keeps 5 s" \
+    "5 $((5 * poll_hz))" "$(_poll_sleep_total)"
+  if [[ -e "$poll_state/owner" ]]; then
+    _pass "poll bounds ($poll_mode): leaves the live owner's state"
+  else
+    _fail "poll bounds ($poll_mode): leaves the live owner's state"
+  fi
+done
+rm -rf "$poll_cache"
+# A host whose sleep rejects fractions must still run the whole supervisor
+# lifecycle, on 1 s polls and without retrying a fraction after the probe.
+integer_sleep_bin="$tmp/integer-sleep-bin"
+integer_sleep_log="$tmp/integer-sleep.log"
+mkdir -p "$integer_sleep_bin"
+_write_stub "$integer_sleep_bin/sleep" \
+  'if [[ ! $1 =~ ^[0-9]+$ ]]; then' \
+  '  printf "rejected %s\n" "$1" >>"$ETTUN_TEST_SLEEP_LOG"' \
+  '  exit 1' \
+  'fi' \
+  "exec $real_sleep_q \"\$1\""
+remote_state="$remote_cache/ettun/$mixed_key"
+remote_owner="$remote_state/owner"
+rm -f "${remote_data_dir:?}"/* "$integer_sleep_log"
+ETTUN_TEST_SLEEP_LOG="$integer_sleep_log" \
+  remote_path_prefix="$integer_sleep_bin" \
+  _start_remote_supervisor "$mixed_remote" "$mixed_control" "$mixed_stop"
+integer_supervisor_pid=$remote_pid
+_wait_for_file "$remote_data_dir/$mixed_reverse_port.pid" ||
+  _fail "integer-only sleep: supervisor starts its listeners"
+_write_remote_fifo "$remote_fifos/$mixed_stop" "$mixed_token" ||
+  _fail "integer-only sleep: stop listener accepts its token"
+if ! _wait_for_processes_stopped "$integer_supervisor_pid"; then
+  _fail "integer-only sleep: stop completes within deadline"
+  _report_remote_timeout "integer-only stop" "$integer_supervisor_pid"
+  kill -KILL "$integer_supervisor_pid" 2>/dev/null || true
+fi
+integer_exit=0
+wait "$integer_supervisor_pid" || integer_exit=$?
+_assert_exit "integer-only sleep: authenticated stop succeeds" 0 "$integer_exit"
+_assert_eq "integer-only sleep: only the capability probe asks for a fraction" \
+  "rejected 0.01" "$(cat "$integer_sleep_log" 2>/dev/null)"
+if [[ ! -e $remote_state ]]; then
+  _pass "integer-only sleep: removes owned state"
+else
+  _fail "integer-only sleep: removes owned state"
+fi
+rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
+
+# The control handler's USR1 wake can land while the supervisor reaps a
+# listener. A caught signal ends wait early with a status above 128; taken as
+# the listener's status, it turned a clean exit into a retryable failure. A ps
+# stub reports the chosen listener as a zombie while it still runs, so the
+# supervisor blocks in that listener's wait; a wake then arrives before the
+# listener exits cleanly. The supervisor must carry on and later stop cleanly.
+order_bin="$tmp/order-bin"
+order_zombies="$tmp/order-zombies"
+order_lied="$tmp/order-lied"
+mkdir -p "$order_bin"
+_write_stub "$order_bin/ps" \
+  'if [[ $# -eq 4 && $1 == -o && $2 == stat= && $3 == -p && -r $ETTUN_TEST_PS_ZOMBIES ]] &&' \
+  '  grep -Fxq -- "$4" "$ETTUN_TEST_PS_ZOMBIES"; then' \
+  '  : >"$ETTUN_TEST_PS_LIED"' \
+  '  printf "Z\n"' \
+  '  exit 0' \
+  'fi' \
+  "exec $real_ps_q \"\$@\""
+for order_listener in stop control; do
+  order_pid_file="$tmp/remote-$order_listener.pid"
+  order_listener_port=$mixed_control
+  [[ $order_listener != stop ]] || order_listener_port=$mixed_stop
+  rm -f "${remote_data_dir:?}"/* "$order_zombies" "$order_lied" \
+    "$tmp/remote-stop.pid" "$tmp/remote-control.pid"
+  ETTUN_TEST_PS_ZOMBIES="$order_zombies" ETTUN_TEST_PS_LIED="$order_lied" \
+    remote_path_prefix="$order_bin" \
+    _start_remote_supervisor "$mixed_remote" "$mixed_control" "$mixed_stop"
+  order_supervisor_pid=$remote_pid
+  order_listener_pid=
+  if _wait_for_file "$order_pid_file"; then
+    read -r order_listener_pid <"$order_pid_file"
+  fi
+  if [[ ! $order_listener_pid =~ ^[0-9]+$ ]]; then
+    _fail "wake ordering ($order_listener): listener starts"
+    kill -KILL "$order_supervisor_pid" 2>/dev/null || true
+    wait "$order_supervisor_pid" 2>/dev/null || true
+    continue
+  fi
+  printf '%s\n' "$order_listener_pid" >"$order_zombies"
+  _wait_for_marker "$order_lied" ||
+    _fail "wake ordering ($order_listener): supervisor checks the listener"
+  # Let the supervisor reach the wait; it runs only builtins and a few
+  # status checks after the ps answer.
+  sleep 0.3
+  kill -USR1 "$order_supervisor_pid" 2>/dev/null || true
+  sleep 0.2
+  # Release the listener: it reads one line and exits 0.
+  _write_remote_fifo "$remote_fifos/$order_listener_port" release 2>/dev/null ||
+    true
+  : >"$order_zombies"
+  # The supervisor replaces a listener that exited cleanly. A misread status
+  # would instead end it with a retry marker.
+  order_replaced=0
+  order_wait=$((SECONDS + WAIT_DEADLINE_SECONDS))
+  while ((SECONDS < order_wait)); do
+    order_new_pid=
+    [[ ! -r $order_pid_file ]] || read -r order_new_pid <"$order_pid_file" || true
+    if [[ $order_new_pid =~ ^[0-9]+$ && $order_new_pid != "$order_listener_pid" ]]; then
+      order_replaced=1
+      break
+    fi
+    _process_has_stopped "$order_supervisor_pid" && break
+    sleep 0.1
+  done
+  if ((order_replaced == 1)); then
+    _pass "wake ordering ($order_listener): a wake during its wait keeps the clean exit"
+  else
+    _fail "wake ordering ($order_listener): a wake during its wait keeps the clean exit"
+  fi
+  _write_remote_fifo "$remote_fifos/$mixed_stop" "$mixed_token" 2>/dev/null ||
+    true
+  if ! _wait_for_processes_stopped "$order_supervisor_pid"; then
+    _report_remote_timeout "wake ordering $order_listener" "$order_supervisor_pid"
+    kill -KILL "$order_supervisor_pid" 2>/dev/null || true
+  fi
+  order_exit=0
+  wait "$order_supervisor_pid" || order_exit=$?
+  _assert_exit "wake ordering ($order_listener): supervisor then stops cleanly" \
+    0 "$order_exit"
+  _assert_not_contains "wake ordering ($order_listener): reports no retry" \
+    "ETTUN_COLLISION:" "$(<"$tmp/remote.stderr")"
+  rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
+done
+drain_bound=$((2 * ETTUN_TEST_TIME_SCALE))
+# Real relays: the control handler's wake must reach the supervisor through
+# each relay's actual process model, and only the supervisor.
+ettun_relays=()
+command -v socat >/dev/null 2>&1 && ettun_relays+=(socat)
+_ncat_supports_ettun && ettun_relays+=(ncat)
+wake_handler="$tmp/wake-handler"
+sed -n "/<<'ETTUN_HANDLER'\$/,/^ETTUN_HANDLER\$/p" <<<"$mixed_remote" |
+  sed '1d;$d' >"$wake_handler"
+chmod 700 "$wake_handler"
+
+# Run the generated control handler under RELAY, launched from this Python
+# process, and hold one authenticated attachment open and then close it.
+# Ncat's listener exits on EOF before its handler does, so this also proves
+# the wake does not depend on the listener outliving the handler. A target
+# whose command line names the attempt token, as the supervisor's does, must
+# be woken; an unrelated process, as a recycled PID would be, must not.
+_wake_guard_exchange() {
+  "$test_python" - "$@" <<'PY'
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+relay, relay_path, handler, work, token = sys.argv[1:]
+wait = float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20"))
+scale = float(os.environ.get("ETTUN_TEST_TIME_SCALE", "1"))
+woken = []
+signal.signal(signal.SIGUSR1, lambda _signum, _frame: woken.append(True))
+bystander_woken = os.path.join(work, "bystander.woken")
+bystander_ready = os.path.join(work, "bystander.ready")
+bystander = subprocess.Popen(
+    [
+        sys.executable,
+        "-I",
+        "-c",
+        "import os, signal, sys, time\n"
+        "signal.signal(signal.SIGUSR1, lambda _s, _f: open(sys.argv[1], 'wb').close())\n"
+        "open(sys.argv[2], 'wb').close()\n"
+        "deadline = time.monotonic() + float(sys.argv[3])\n"
+        "while time.monotonic() < deadline:\n"
+        "    time.sleep(0.05)\n",
+        bystander_woken,
+        bystander_ready,
+        str(3 * wait),
+    ]
+)
+
+
+def await_path(path):
+    deadline = time.monotonic() + wait
+    while not os.path.exists(path):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{path} did not appear")
+        time.sleep(0.01)
+
+
+def exchange(target):
+    environment = dict(
+        os.environ,
+        ETTUN_SUPERVISOR_PID=str(target),
+        ETTUN_CONTROL_FILE=os.path.join(work, "control"),
+        ETTUN_TOKEN=token,
+        ETTUN_CONTROL_MARKER="ETTUN_CONTROL",
+        ETTUN_ATTACHED_MARKER=f"ETTUN_ATTACHED:{token}",
+        ETTUN_CONFIRM_MARKER=f"ETTUN_CONFIRM:{token}",
+        ETTUN_CONFIRMED_MARKER=f"ETTUN_CONFIRMED:{token}",
+        ETTUN_STOP_MARKER=f"ETTUN_STOP:{token}",
+        ETTUN_STOPPED_MARKER=f"ETTUN_STOPPED:{token}",
+    )
+    deadline = time.monotonic() + wait
+    while True:
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        if relay == "socat":
+            argv = [relay_path, f"TCP-LISTEN:{port},bind=127.0.0.1,reuseaddr", f"EXEC:{handler}"]
+        else:
+            argv = [relay_path, "--listen", "--exec", handler, "127.0.0.1", str(port)]
+        listener = subprocess.Popen(
+            argv,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        connection = None
+        while connection is None and listener.poll() is None:
+            try:
+                connection = socket.create_connection(("127.0.0.1", port), timeout=scale)
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+        if connection is not None:
+            break
+        # Host traffic took the port first: retry on a fresh one.
+        listener.kill()
+        listener.wait()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("relay listener never accepted")
+    connection.settimeout(wait)
+    with connection:
+        stream = connection.makefile("rb")
+        replies = [stream.readline().decode().strip()]
+        connection.sendall(f"{token}\n".encode())
+        replies.append(stream.readline().decode().strip())
+        connection.sendall(f"ETTUN_CONFIRM:{token}\n".encode())
+        replies.append(stream.readline().decode().strip())
+        # The socket closes only once its file object has closed too.
+        stream.close()
+    listener.wait(timeout=wait)
+    expected = ["ETTUN_CONTROL", f"ETTUN_ATTACHED:{token}", f"ETTUN_CONFIRMED:{token}"]
+    return "ok" if replies == expected else f"bad:{replies!r}"
+
+
+try:
+    await_path(bystander_ready)
+    for case, target in (("parent", os.getpid()), ("bystander", bystander.pid)):
+        woken.clear()
+        handshake = exchange(target)
+        if case == "parent":
+            deadline = time.monotonic() + wait
+            while not woken and time.monotonic() < deadline:
+                time.sleep(0.01)
+        else:
+            # The handler and its listener have exited, so a stray wake was
+            # already sent; give the bystander a moment to record it.
+            time.sleep(0.2)
+        print(
+            f"{case} handshake={handshake} parent-woken={int(bool(woken))} "
+            f"bystander-woken={int(os.path.exists(bystander_woken))}"
+        )
+finally:
+    bystander.kill()
+    bystander.wait()
+PY
+}
+
+if ((${#ettun_relays[@]} == 0)); then
+  printf '  SKIP: supervisor wake checks require local socat or Nmap Ncat\n'
+fi
+for wake_relay in "${ettun_relays[@]}"; do
+  wake_dir="$tmp/wake-$wake_relay"
+  mkdir -p "$wake_dir"
+  # The token argument puts it in this harness's command line.
+  wake_result=$(_wake_guard_exchange "$wake_relay" \
+    "$(command -v "$wake_relay")" "$wake_handler" "$wake_dir" \
+    cccccccccccccccccccccccccccccccc 2>&1) || true
+  _assert_contains "supervisor wake ($wake_relay): reaches the supervisor" \
+    "parent handshake=ok parent-woken=1 bystander-woken=0" "$wake_result"
+  _assert_contains "supervisor wake ($wake_relay): spares a recycled PID" \
+    "bystander handshake=ok parent-woken=0 bystander-woken=0" "$wake_result"
+done
+
+# Mirror the system tools without either relay, then add back only RELAY and
+# the stretched sleep, so the supervisor picks the relay under test.
+_relay_only_bin() {
+  local relay="$1" dir="$tmp/relay-only-$1" dir_entry source tool
+  local -a sources=() system_dirs=()
+  mkdir -p "$dir"
+  ln -s "$stretch_bin/sleep" "$dir/sleep"
+  for tool in "$relay" flock; do
+    ln -s "$(command -v "$tool")" "$dir/$tool"
+  done
+  IFS=: read -r -a system_dirs <<<"$test_system_path"
+  for dir_entry in "${system_dirs[@]}"; do
+    for source in "$dir_entry"/*; do
+      [[ -x "$source" && ! -d "$source" ]] || continue
+      case ${source##*/} in socat | ncat) continue ;; esac
+      sources+=("$source")
+    done
+  done
+  # One ln call: an existing name keeps its earlier, higher-precedence target.
+  ln -s "${sources[@]}" "$dir/" 2>/dev/null || true
+  printf '%s\n' "$dir"
+}
+
+# Closing an attached control stream is how a client stops its tunnel, and the
+# supervisor must then exit well inside a caller's short stop bound. The
+# attached loop keeps a 1 s steady-state poll, stretched here far past that
+# bound, so only the handler's wake can end the drain in time.
+_remote_drain_exchange() {
+  "$test_python" - "$@" <<'PY'
+import os
+import socket
+import subprocess
+import sys
+import time
+
+port, token, watched, stretched, supervisor = sys.argv[1:]
+wait = float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20"))
+scale = float(os.environ.get("ETTUN_TEST_TIME_SCALE", "1"))
+deadline = time.monotonic() + wait
+while True:
+    try:
+        connection = socket.create_connection(("127.0.0.1", int(port)), timeout=scale)
+        break
+    except OSError:
+        with open(watched, encoding="utf-8", errors="replace") as source:
+            if "ETTUN_COLLISION:" in source.read():
+                sys.exit(3)
+        if time.monotonic() >= deadline:
+            raise
+        time.sleep(0.05)
+connection.settimeout(wait)
+stream = connection.makefile("rb")
+replies = [stream.readline().decode().strip()]
+connection.sendall(f"{token}\n".encode())
+replies.append(stream.readline().decode().strip())
+connection.sendall(f"ETTUN_CONFIRM:{token}\n".encode())
+replies.append(stream.readline().decode().strip())
+if replies != ["ETTUN_CONTROL", f"ETTUN_ATTACHED:{token}", f"ETTUN_CONFIRMED:{token}"]:
+    raise RuntimeError(f"unexpected attachment replies: {replies!r}")
+# Close only once the supervisor waits in its attached loop's stretched poll.
+while not (os.path.exists(stretched) and os.path.getsize(stretched) > 0):
+    if time.monotonic() >= deadline:
+        raise TimeoutError("supervisor never reached its attached poll")
+    time.sleep(0.02)
+stream.close()
+connection.close()
+start = time.monotonic()
+while True:
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", supervisor],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).stdout.strip()
+    if not state or "Z" in state:
+        break
+    if time.monotonic() - start >= wait:
+        sys.exit(1)
+    time.sleep(0.02)
+print(f"{time.monotonic() - start:.2f}")
+PY
+}
+
+if command -v flock >/dev/null 2>&1; then
+  for drain_relay in "${ettun_relays[@]}"; do
+    drain_bin=$(_relay_only_bin "$drain_relay")
+    drain_cache="$tmp/drain-cache-$drain_relay"
+    drain_state="$drain_cache/ettun/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-10463"
+    drain_stretched="$tmp/drain-$drain_relay.stretched"
+    mkdir -p "$drain_cache"
+    # Retry with a fresh launch when host traffic took a generated port first.
+    for _ in 1 2 3 4 5; do
+      rm -f "$drain_stretched"
+      _select_local_remote_launch 10463 all
+      drain_command="$remote_command"
+      drain_control=$(sed -n 's/^ettun_control_port=//p' <<<"$drain_command")
+      drain_token=$(sed -n 's/^ettun_token=//p' <<<"$drain_command")
+      PATH="$drain_bin" XDG_CACHE_HOME="$drain_cache" HOME="$tmp" \
+        ETTUN_TEST_STRETCH_MARKER="$drain_stretched" \
+        sh -c "$drain_command" >"$tmp/drain.stdout" 2>"$tmp/drain.stderr" &
+      drain_supervisor_pid=$!
+      drain_status=0
+      drain_seconds=$(_remote_drain_exchange "$drain_control" "$drain_token" \
+        "$tmp/drain.stderr" "$drain_stretched" "$drain_supervisor_pid") ||
+        drain_status=$?
+      if ((drain_status != 0)) &&
+        ! _process_has_stopped "$drain_supervisor_pid"; then
+        kill -KILL "$drain_supervisor_pid" 2>/dev/null || true
+      fi
+      drain_exit=0
+      wait "$drain_supervisor_pid" || drain_exit=$?
+      ((drain_status == 3)) || break
+    done
+    if ((drain_status == 0)) && _seconds_below "$drain_seconds" "$drain_bound"; then
+      _pass "remote drain ($drain_relay): exits within ${drain_bound}s of the stream closing"
+    else
+      _fail "remote drain ($drain_relay): exits within ${drain_bound}s of the stream closing (took ${drain_seconds:-too long})"
+      tail -n 20 "$tmp/drain.stderr" >&2 || true
+    fi
+    _assert_exit "remote drain ($drain_relay): ends as an attached stop" 0 "$drain_exit"
+    if [[ ! -e $drain_state ]]; then
+      _pass "remote drain ($drain_relay): removes owned state"
+    else
+      _fail "remote drain ($drain_relay): removes owned state"
+    fi
+    drain_naps=()
+    [[ ! -r $drain_stretched ]] || IFS=$'\n' read -r -d '' -a drain_naps \
+      <"$drain_stretched" || true
+    if ((${#drain_naps[@]} > 0)) &&
+      _wait_for_processes_stopped "${drain_naps[@]}"; then
+      _pass "remote drain ($drain_relay): stops the interrupted poll"
+    else
+      _fail "remote drain ($drain_relay): stops the interrupted poll"
+    fi
+    _kill_stretched_sleeps "$drain_stretched"
+  done
+else
+  printf '  SKIP: remote drain checks require local flock\n'
 fi
 
 echo ""
