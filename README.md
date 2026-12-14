@@ -18,6 +18,10 @@ The requested data port (`localhost:10443`) and one dynamically selected,
 token-protected control port are opened on the client's loopback interface.
 Only loopback listeners are opened on the ET server. `database.internal:443`
 does not need to run ET; it only needs to be reachable from `gateway.example`.
+A local route to `localhost` or `127.0.0.1` relays to `localhost`, and the
+relay tries each address that name resolves to, as `ssh -L` does. A service
+listening on only one of `127.0.0.1` and `::1` is therefore reachable either
+way with Ncat 7.50 or later or socat 1.8 or later; socat 1.7 tries IPv4 only.
 
 Why not ET's own `--tunnel`/`--reversetunnel` forwards? In ET releases through
 7.0.0, those always connect to localhost on the far end, even when given a

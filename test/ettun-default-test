@@ -1624,6 +1624,29 @@ _assert_contains "mixed routes: reports the local route" \
 _assert_contains "mixed routes: reports the reverse route" \
   'localhost:22022 -> 127.0.0.1:22' "$mixed_output"
 
+# A service bound to only one loopback family must still be reachable, so
+# either loopback spelling relays to localhost, which the relay resolves and
+# tries address by address. Any other host is passed through unchanged.
+_assert_contains "mixed routes: socat relay keeps a non-loopback target" \
+  '"TCP:service.internal:443"' "$mixed_remote"
+loopback_remote=''
+for loopback_host in localhost 127.0.0.1; do
+  _run_ettun gateway.example 10446 "$loopback_host" 8080
+  _assert_exit "loopback target ($loopback_host): launch succeeds" 0 "$run_exit"
+  _assert_contains "loopback target ($loopback_host): reports the requested target" \
+    "localhost:10446 -> $loopback_host:8080" "$(cat "$stdout")"
+  if [[ ! -s $bootstrap_payload_file ]]; then
+    _fail "loopback target ($loopback_host): publishes a remote supervisor"
+    continue
+  fi
+  loopback_remote=$(_decode_remote_payload "$(<"$bootstrap_payload_file")")
+  _assert_contains "loopback target ($loopback_host): ncat relay tries every localhost address" \
+    '--sh-exec "$ettun_ncat_child_prefix exec ncat -- localhost 8080"' \
+    "$loopback_remote"
+  _assert_contains "loopback target ($loopback_host): socat relay tries every localhost address" \
+    '"TCP:localhost:8080"' "$loopback_remote"
+done
+
 _run_ettun gateway.example --reverse 22023 127.0.0.1 22
 reverse_only_commands=$(cat "$log")
 reverse_only_output=$(cat "$stdout")
@@ -3115,6 +3138,216 @@ for wake_relay in "${ettun_relays[@]}"; do
     "parent handshake=ok parent-woken=1 bystander-woken=0" "$wake_result"
   _assert_contains "supervisor wake ($wake_relay): spares a recycled PID" \
     "bystander handshake=ok parent-woken=0 bystander-woken=0" "$wake_result"
+done
+
+# Ncat children run behind the supervisor's descriptor-closing prefix, as live
+# ones do; without it the child keeps the client open past the service's close.
+loopback_ncat_prefix=$(
+  sh -c "$(grep '^ettun_ncat_child_prefix=' <<<"$loopback_remote")"'
+    printf "%s" "$ettun_ncat_child_prefix"'
+)
+
+# Run RELAY with the loopback relay command the supervisor generates (pinned by
+# the loopback target checks above) against a service bound to each mix of
+# loopback families. Each case prints what the client read up to EOF: "none"
+# for nothing, "hung" if the relay never passed on the service's close.
+_loopback_relay_exchange() {
+  "$test_python" - "$@" <<'PY'
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+relay, relay_path, ncat_prefix = sys.argv[1:]
+wait = float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20"))
+scale = float(os.environ.get("ETTUN_TEST_TIME_SCALE", "1"))
+
+
+def ipv6_localhost():
+    # The relay can only try ::1 when localhost resolves to it here.
+    try:
+        resolved = socket.getaddrinfo("localhost", None, socket.AF_INET6)
+        with socket.socket(socket.AF_INET6) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        return False
+    return any(address[4][0] == "::1" for address in resolved)
+
+
+def free_port(family, host):
+    with socket.socket(family) as probe:
+        probe.bind((host, 0))
+        return probe.getsockname()[1]
+
+
+def target_port():
+    # One port free on both families, so each case can bind any mix of them.
+    deadline = time.monotonic() + wait
+    while True:
+        port = free_port(socket.AF_INET, "127.0.0.1")
+        try:
+            with socket.socket(socket.AF_INET6) as probe:
+                probe.bind(("::1", port))
+            return port
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+
+
+first_reset = threading.Lock()
+
+
+def serve(server, label, mode):
+    # "reply" answers and then closes first, so the client must see EOF.
+    # "reset-first" aborts the first session on any of the case's servers and
+    # answers later ones, so a session retried on another address shows up.
+    server.settimeout(wait)
+    while True:
+        try:
+            connection, _ = server.accept()
+        except OSError:
+            return
+        # The socket closes only once its file object has closed too.
+        with connection, connection.makefile("rb") as stream:
+            connection.settimeout(wait)
+            try:
+                request = stream.readline().decode().strip()
+                if mode == "reset-first" and first_reset.acquire(blocking=False):
+                    connection.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                    )
+                    continue
+                connection.sendall(f"{label}:{request}\n".encode())
+            except OSError:
+                continue
+
+
+def read_to_eof(connection):
+    received = b""
+    while True:
+        try:
+            chunk = connection.recv(4096)
+        except socket.timeout:
+            return "hung"
+        except ConnectionResetError:
+            chunk = b""
+        if not chunk:
+            return received.decode().strip() or "none"
+        received += chunk
+
+
+def run(services, after_reset=False):
+    port = target_port()
+    servers = []
+    for family, host, label, mode in services:
+        server = socket.socket(family)
+        server.bind((host, port))
+        server.listen(4)
+        threading.Thread(target=serve, args=(server, label, mode), daemon=True).start()
+        servers.append(server)
+    environment = dict(
+        os.environ,
+        PATH=os.path.dirname(relay_path) + os.pathsep + os.environ["PATH"],
+    )
+    deadline = time.monotonic() + wait
+    try:
+        while True:
+            listen_port = free_port(socket.AF_INET, "127.0.0.1")
+            if relay == "socat":
+                argv = [relay_path, f"TCP-LISTEN:{listen_port},bind=127.0.0.1,reuseaddr,fork", f"TCP:localhost:{port}"]
+            else:
+                argv = [relay_path, "--listen", "--keep-open", "--sh-exec", f"{ncat_prefix} exec ncat -- localhost {port}", "127.0.0.1", str(listen_port)]
+            listener = subprocess.Popen(
+                argv,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            connection = None
+            while connection is None and listener.poll() is None:
+                try:
+                    connection = socket.create_connection(("127.0.0.1", listen_port), timeout=scale)
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.02)
+            if connection is not None:
+                break
+            # Host traffic took the port first: retry on a fresh one.
+            listener.kill()
+            listener.wait()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("relay listener never accepted")
+        try:
+            connection.settimeout(wait)
+            with connection:
+                connection.sendall(b"ping\n")
+                reply = read_to_eof(connection)
+                if after_reset:
+                    # An aborted session must end the client's connection, not
+                    # carry its next bytes to the service's other address.
+                    try:
+                        connection.sendall(b"more\n")
+                    except OSError:
+                        pass
+                    reply = read_to_eof(connection)
+        finally:
+            listener.kill()
+            listener.wait()
+    finally:
+        for server in servers:
+            server.close()
+    return reply
+
+
+v4 = (socket.AF_INET, "127.0.0.1", "v4", "reply")
+v6 = (socket.AF_INET6, "::1", "v6", "reply")
+print(f"ipv4-only={run([v4])}")
+print(f"neither={run([])}")
+if ipv6_localhost():
+    print(f"ipv6-only={run([v6])}")
+    print(f"both={run([v4, v6])}")
+    v4_reset = (socket.AF_INET, "127.0.0.1", "v4", "reset-first")
+    v6_reset = (socket.AF_INET6, "::1", "v6", "reset-first")
+    print(f"after-reset={run([v4_reset, v6_reset], after_reset=True)}")
+else:
+    print("ipv6=unavailable")
+PY
+}
+
+if ((${#ettun_relays[@]} == 0)); then
+  printf '  SKIP: loopback relay checks require local socat or Nmap Ncat\n'
+fi
+for loopback_relay in "${ettun_relays[@]}"; do
+  loopback_result=$(_loopback_relay_exchange "$loopback_relay" \
+    "$(command -v "$loopback_relay")" "$loopback_ncat_prefix" 2>&1) || true
+  _assert_contains "loopback relay ($loopback_relay): reaches an IPv4-only service" \
+    "ipv4-only=v4:ping" "$loopback_result"
+  _assert_contains "loopback relay ($loopback_relay): closes when nothing listens" \
+    "neither=none" "$loopback_result"
+  if [[ $loopback_result == *ipv6=unavailable* ]]; then
+    printf '  SKIP: loopback relay (%s): IPv6 cases need localhost on ::1\n' \
+      "$loopback_relay"
+    continue
+  fi
+  # socat 1.7 resolves localhost to IPv4 only, as it always did.
+  if [[ $loopback_relay == socat && $loopback_result == *ipv6-only=none* ]]; then
+    printf '  SKIP: loopback relay (socat): this socat predates 1.8 address retries\n'
+  else
+    _assert_contains "loopback relay ($loopback_relay): reaches an IPv6-only service" \
+      "ipv6-only=v6:ping" "$loopback_result"
+  fi
+  if [[ $loopback_result == *both=v4:ping* || $loopback_result == *both=v6:ping* ]]; then
+    _pass "loopback relay ($loopback_relay): reaches a dual-stack service"
+  else
+    _fail "loopback relay ($loopback_relay): reaches a dual-stack service ($loopback_result)"
+  fi
+  _assert_contains "loopback relay ($loopback_relay): never retries a failed session elsewhere" \
+    "after-reset=none" "$loopback_result"
 done
 
 # Mirror the system tools without either relay, then add back only RELAY and

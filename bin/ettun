@@ -926,7 +926,18 @@ choose_local_control_port() {
 build_remote_script() {
   local relay_port="$1" control_port="$2" stop_port="$3" token="$4" key="$5"
   local local_enabled="$6" reverse_enabled="$7" reverse_port="$8"
-  local reverse_transport_port="$9"
+  local reverse_transport_port="$9" relay_host="$target_host"
+
+  # A loopback service may listen on only one of 127.0.0.1 and ::1: many
+  # runtimes bind "localhost" to whichever address resolves first. Naming
+  # localhost lets the relay connect the way ssh -L does, trying each address
+  # the name resolves to until one accepts (Ncat 7.50+, socat 1.8+; socat 1.7
+  # resolves IPv4 only, as before). The choice happens at connect time, so it
+  # adds no probe connection or extra process, and a failed session never
+  # retries on another address.
+  case "$relay_host" in
+    127.0.0.1) relay_host=localhost ;;
+  esac
 
   # This here-document becomes a standalone /bin/sh supervisor on VIA. It must
   # stay POSIX-shell compatible because personal servers need only etserver and
@@ -1364,9 +1375,9 @@ pending_remote_signal=0
 defer_remote_signals
 if [ "\$ettun_local_enabled" -eq 1 ]; then
   if [ "\$ettun_relay" = ncat ]; then
-    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep "\$ettun_poll"; done; trap '' HUP INT TERM; exec ncat --listen --keep-open --sh-exec "\$ettun_ncat_child_prefix exec ncat -- $target_host $target_port" 127.0.0.1 "\$ettun_relay_port") &
+    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep "\$ettun_poll"; done; trap '' HUP INT TERM; exec ncat --listen --keep-open --sh-exec "\$ettun_ncat_child_prefix exec ncat -- $relay_host $target_port" 127.0.0.1 "\$ettun_relay_port") &
   else
-    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep "\$ettun_poll"; done; trap '' HUP INT TERM; exec socat "TCP-LISTEN:\$ettun_relay_port,bind=127.0.0.1,reuseaddr,fork" "TCP:$target_host:$target_port") &
+    (exec 7>&-; while [ ! -e "\$ettun_relay_gate" ]; do kill -0 "\$supervisor_pid" 2>/dev/null || exit 1; sleep "\$ettun_poll"; done; trap '' HUP INT TERM; exec socat "TCP-LISTEN:\$ettun_relay_port,bind=127.0.0.1,reuseaddr,fork" "TCP:$relay_host:$target_port") &
   fi
   relay_pid=\$!
 fi
