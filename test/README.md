@@ -61,6 +61,10 @@ load measurements.
   fractional seconds; a `ps` stub holds it in a listener's wait while a wake
   arrives; and, with each available real relay, the control handler's wake
   and the drain after an attached stream closes are checked end to end.
+  Loopback targets are pinned to the generated `localhost` relay commands,
+  which each available real relay then runs against IPv4-only, IPv6-only,
+  dual-stack, and absent services, checking that the service's close reaches
+  the client and that a reset session is never retried on another address.
 - `ettun-fixture.sh` creates isolated command stubs and shared transport
   fixtures. It is sourced by the suites and is not an independent entrypoint.
   Its `perl` stub keeps most cases on the stubbed socket-table checks so
