@@ -127,10 +127,10 @@ The client needs:
 The `VIA` host needs `/bin/sh`, `env`, `etserver`, `flock`, `base64`, `gzip`, a
 SHA-256 implementation, and either `socat` or Nmap's `ncat` 7.50 or newer
 (older Ncat connects only to the first address `localhost` resolves to, which
-for a loopback target is usually `::1`). `socat` is preferred because its relay preserves transparent half-close behavior. The
-`ncat` fallback is suitable for long-lived full-duplex protocols such as RDP
-and VNC, but request/response protocols that half-close before reading a reply
-should use `socat`.
+for a loopback target is usually `::1`). `socat` is preferred because its relay
+preserves transparent half-close behavior. The `ncat` fallback is suitable for
+long-lived full-duplex protocols such as RDP and VNC, but request/response
+protocols that half-close before reading a reply should use `socat`.
 
 Where the `VIA` host's `sleep` accepts fractional seconds, as most do, the
 remote supervisor polls in tenths of a second while it starts and stops;
