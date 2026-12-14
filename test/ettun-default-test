@@ -3146,11 +3146,24 @@ loopback_ncat_prefix=$(
   sh -c "$(grep '^ettun_ncat_child_prefix=' <<<"$loopback_remote")"'
     printf "%s" "$ettun_ncat_child_prefix"'
 )
+# Take each relay's connect side from the generated supervisor (for the
+# 127.0.0.1 target, port 8080), so these cases run what ettun ships.
+loopback_ncat_connect=$(sed -n \
+  's/.*--sh-exec "\$ettun_ncat_child_prefix \(exec ncat -- [^"]*\)" 127\.0\.0\.1 "\$ettun_relay_port".*/\1/p' \
+  <<<"$loopback_remote")
+loopback_socat_connect=$(sed -n \
+  's/.*"TCP-LISTEN:\$ettun_relay_port,[^"]*" "\([^"]*\)").*/\1/p' \
+  <<<"$loopback_remote")
+if [[ $loopback_ncat_connect == *' 8080' && $loopback_socat_connect == *:8080 ]]; then
+  _pass "loopback relay: finds both generated connect commands"
+else
+  _fail "loopback relay: finds both generated connect commands (ncat '$loopback_ncat_connect', socat '$loopback_socat_connect')"
+fi
 
-# Run RELAY with the loopback relay command the supervisor generates (pinned by
-# the loopback target checks above) against a service bound to each mix of
-# loopback families. Each case prints what the client read up to EOF: "none"
-# for nothing, "hung" if the relay never passed on the service's close.
+# Run RELAY with the generated loopback connect command, retargeted to each
+# case's port, against a service bound to each mix of loopback families. Each
+# case prints what the client read up to EOF: "none" for nothing, "hung" if the
+# relay never passed on the service's close.
 _loopback_relay_exchange() {
   "$test_python" - "$@" <<'PY'
 import os
@@ -3161,7 +3174,7 @@ import sys
 import threading
 import time
 
-relay, relay_path, ncat_prefix = sys.argv[1:]
+relay, relay_path, ncat_prefix, ncat_connect, socat_connect = sys.argv[1:]
 wait = float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20"))
 scale = float(os.environ.get("ETTUN_TEST_TIME_SCALE", "1"))
 
@@ -3239,15 +3252,30 @@ def read_to_eof(connection):
         received += chunk
 
 
+def bind_services(services):
+    # Host traffic can take the probed port before these binds: retry fresh.
+    deadline = time.monotonic() + wait
+    while True:
+        port = target_port()
+        servers = []
+        try:
+            for family, host, _, _ in services:
+                server = socket.socket(family)
+                servers.append(server)
+                server.bind((host, port))
+                server.listen(4)
+            return port, servers
+        except OSError:
+            for server in servers:
+                server.close()
+            if time.monotonic() >= deadline:
+                raise
+
+
 def run(services, after_reset=False):
-    port = target_port()
-    servers = []
-    for family, host, label, mode in services:
-        server = socket.socket(family)
-        server.bind((host, port))
-        server.listen(4)
+    port, servers = bind_services(services)
+    for server, (_, _, label, mode) in zip(servers, services):
         threading.Thread(target=serve, args=(server, label, mode), daemon=True).start()
-        servers.append(server)
     environment = dict(
         os.environ,
         PATH=os.path.dirname(relay_path) + os.pathsep + os.environ["PATH"],
@@ -3257,9 +3285,11 @@ def run(services, after_reset=False):
         while True:
             listen_port = free_port(socket.AF_INET, "127.0.0.1")
             if relay == "socat":
-                argv = [relay_path, f"TCP-LISTEN:{listen_port},bind=127.0.0.1,reuseaddr,fork", f"TCP:localhost:{port}"]
+                connect = socat_connect.rsplit(":", 1)[0] + f":{port}"
+                argv = [relay_path, f"TCP-LISTEN:{listen_port},bind=127.0.0.1,reuseaddr,fork", connect]
             else:
-                argv = [relay_path, "--listen", "--keep-open", "--sh-exec", f"{ncat_prefix} exec ncat -- localhost {port}", "127.0.0.1", str(listen_port)]
+                connect = ncat_connect.rsplit(" ", 1)[0] + f" {port}"
+                argv = [relay_path, "--listen", "--keep-open", "--sh-exec", f"{ncat_prefix} {connect}", "127.0.0.1", str(listen_port)]
             listener = subprocess.Popen(
                 argv,
                 env=environment,
@@ -3324,7 +3354,8 @@ if ((${#ettun_relays[@]} == 0)); then
 fi
 for loopback_relay in "${ettun_relays[@]}"; do
   loopback_result=$(_loopback_relay_exchange "$loopback_relay" \
-    "$(command -v "$loopback_relay")" "$loopback_ncat_prefix" 2>&1) || true
+    "$(command -v "$loopback_relay")" "$loopback_ncat_prefix" \
+    "$loopback_ncat_connect" "$loopback_socat_connect" 2>&1) || true
   _assert_contains "loopback relay ($loopback_relay): reaches an IPv4-only service" \
     "ipv4-only=v4:ping" "$loopback_result"
   _assert_contains "loopback relay ($loopback_relay): closes when nothing listens" \
@@ -3335,8 +3366,13 @@ for loopback_relay in "${ettun_relays[@]}"; do
     continue
   fi
   # socat 1.7 resolves localhost to IPv4 only, as it always did.
-  if [[ $loopback_relay == socat && $loopback_result == *ipv6-only=none* ]]; then
-    printf '  SKIP: loopback relay (socat): this socat predates 1.8 address retries\n'
+  loopback_socat_version=''
+  [[ $loopback_relay == socat ]] &&
+    loopback_socat_version=$(socat -V 2>/dev/null |
+      sed -n 's/^socat version \([0-9]*\.[0-9]*\).*/\1/p')
+  if [[ $loopback_socat_version == 1.[0-7] ]]; then
+    printf '  SKIP: loopback relay (socat %s): IPv6-only needs socat 1.8\n' \
+      "$loopback_socat_version"
   else
     _assert_contains "loopback relay ($loopback_relay): reaches an IPv6-only service" \
       "ipv6-only=v6:ping" "$loopback_result"
