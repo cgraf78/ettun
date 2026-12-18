@@ -1334,7 +1334,8 @@ wake_supervisor() {
     *"\$ETTUN_TOKEN"*) kill -USR1 "\$ETTUN_SUPERVISOR_PID" 2>/dev/null || : ;;
   esac
 }
-trap wake_supervisor EXIT
+# Only a committed stop or a held stream needs an immediate wake. A rejected
+# client can otherwise interrupt the supervisor while it reaps that listener.
 printf '%s\n' "\$ETTUN_CONTROL_MARKER" || exit 0
 received_token=
 IFS= read -r received_token || :
@@ -1344,6 +1345,7 @@ IFS= read -r received_token || :
 # publishes the token atomically. If expiry unlinked it first, never acknowledge.
 if [ "\$received_token" = "\$ETTUN_STOP_MARKER" ]; then
   mv "\$ETTUN_CONTROL_GATE" "\$ETTUN_CONTROL_FILE" 2>/dev/null || exit 74
+  trap wake_supervisor EXIT
   printf '%s\n' "\$ETTUN_STOPPED_MARKER" || exit 0
 elif [ "\$received_token" = "\$ETTUN_TOKEN" ]; then
   printf '%s\n' "\$ETTUN_ATTACHED_MARKER" || exit 0
@@ -1351,6 +1353,7 @@ elif [ "\$received_token" = "\$ETTUN_TOKEN" ]; then
   IFS= read -r received_confirm || exit 0
   [ "\$received_confirm" = "\$ETTUN_CONFIRM_MARKER" ] || exit 0
   mv "\$ETTUN_CONTROL_GATE" "\$ETTUN_CONTROL_FILE" 2>/dev/null || exit 74
+  trap wake_supervisor EXIT
   printf '%s\n' "\$ETTUN_CONFIRMED_MARKER" || exit 0
   while IFS= read -r _; do :; done
 else

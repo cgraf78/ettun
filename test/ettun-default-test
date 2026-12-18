@@ -3109,6 +3109,15 @@ def exchange(target):
         ETTUN_STOP_MARKER=f"ETTUN_STOP:{token}",
         ETTUN_STOPPED_MARKER=f"ETTUN_STOPPED:{token}",
     )
+    if target == os.getpid():
+        # A rejected attempt can exit just as its listener is being reaped.
+        # It must not deliver another wake during that wait.
+        subprocess.run(
+            [handler], input=b"wrong-token\n", env=environment,
+            stdout=subprocess.PIPE, check=True, timeout=wait,
+        )
+        print(f"rejected parent-woken={int(bool(woken))}")
+        woken.clear()
     deadline = time.monotonic() + wait
     while True:
         probe = socket.socket()
@@ -3189,6 +3198,8 @@ for wake_relay in "${ettun_relays[@]}"; do
   wake_result=$(_wake_guard_exchange "$wake_relay" \
     "$(command -v "$wake_relay")" "$wake_handler" "$wake_dir" \
     cccccccccccccccccccccccccccccccc 2>&1) || true
+  _assert_contains "supervisor wake ($wake_relay): rejected input sends no wake" \
+    "rejected parent-woken=0" "$wake_result"
   _assert_contains "supervisor wake ($wake_relay): reaches the supervisor" \
     "parent handshake=ok parent-woken=1 bystander-woken=0" "$wake_result"
   _assert_contains "supervisor wake ($wake_relay): spares a recycled PID" \
