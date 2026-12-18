@@ -2897,6 +2897,39 @@ else
 fi
 rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
 
+# An interrupted start can leave the remote supervisor running with no
+# client, or with a client that never confirms. Shorten only the fixture's
+# attachment budget. The bootstrap and ordinary stop bounds stay unchanged.
+for abandoned in absent partial; do
+  attach_case=${mixed_remote/attach_seconds=120/attach_seconds=$((2 * ETTUN_TEST_TIME_SCALE))}
+  rm -f "${remote_data_dir:?}"/* "$remote_fifos/$mixed_control.reply"
+  _start_remote_supervisor "$attach_case" "$mixed_control" "$mixed_stop"
+  _wait_for_file "$remote_data_dir/$mixed_reverse_port.pid" ||
+    _fail "abandoned $abandoned: reverse listener starts"
+  if [[ $abandoned == partial ]]; then
+    exec 9<>"$remote_fifos/$mixed_control"
+    printf '%s\n' "$mixed_token" >&9
+    _wait_for_line "$remote_fifos/$mixed_control.reply" "ETTUN_ATTACHED:$mixed_token" ||
+      _fail "abandoned partial: reaches confirmation wait"
+  fi
+  if ! _wait_for_processes_stopped "$remote_pid"; then
+    _fail "abandoned $abandoned: supervisor did not expire"
+    kill -TERM "$remote_pid" 2>/dev/null || true
+  fi
+  [[ $abandoned != partial ]] || exec 9>&-
+  attach_exit=0
+  _reap "$remote_pid" "abandoned $abandoned" "$tmp/remote.stderr" || attach_exit=$?
+  _assert_exit "abandoned $abandoned: times out" 124 "$attach_exit"
+  _assert_contains "abandoned $abandoned: reports the attempt" \
+    "ETTUN_FATAL:$mixed_token:124:attachment-timeout" "$(<"$tmp/remote.stderr")"
+  if [[ -e $remote_state ]]; then
+    _fail "abandoned $abandoned: leaves owned state"
+  else
+    _pass "abandoned $abandoned: releases owned state"
+  fi
+  rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
+done
+
 # The control handler's USR1 wake can land while the supervisor reaps a
 # listener. A caught signal ends wait early with a status above 128; taken as
 # the listener's status, it turned a clean exit into a retryable failure. A ps
@@ -2993,6 +3026,24 @@ sed -n "/<<'ETTUN_HANDLER'\$/,/^ETTUN_HANDLER\$/p" <<<"$mixed_remote" |
   sed '1d;$d' >"$wake_handler"
 chmod 700 "$wake_handler"
 
+# Expiry has removed this attempt's gate while the handler was waiting
+# for confirmation. A late reply must neither publish nor acknowledge it.
+late_reply=$(ETTUN_TOKEN="$mixed_token" ETTUN_CONTROL_FILE="$tmp/late-control" \
+  ETTUN_CONTROL_GATE="$tmp/expired-gate" ETTUN_SUPERVISOR_PID='' \
+  ETTUN_CONTROL_MARKER=ready ETTUN_ATTACHED_MARKER=attached \
+  ETTUN_CONFIRM_MARKER=confirm ETTUN_CONFIRMED_MARKER=confirmed \
+  ETTUN_STOP_MARKER=stop sh "$wake_handler" 2>"$tmp/late.stderr" <<EOF
+$mixed_token
+confirm
+EOF
+)
+_assert_eq "expired attachment: no confirmation" $'ready\nattached' "$late_reply"
+if [[ -e "$tmp/late-control" ]]; then
+  _fail "expired attachment: published a late token"
+else
+  _pass "expired attachment: no late token"
+fi
+
 # Run the generated control handler under RELAY, launched from this Python
 # process, and hold one authenticated attachment open and then close it.
 # Ncat's listener exits on EOF before its handler does, so this also proves
@@ -3042,10 +3093,14 @@ def await_path(path):
 
 
 def exchange(target):
+    gate = os.path.join(work, "control-ready")
+    with open(gate, "w") as output:
+        output.write(token + "\n")
     environment = dict(
         os.environ,
         ETTUN_SUPERVISOR_PID=str(target),
         ETTUN_CONTROL_FILE=os.path.join(work, "control"),
+        ETTUN_CONTROL_GATE=gate,
         ETTUN_TOKEN=token,
         ETTUN_CONTROL_MARKER="ETTUN_CONTROL",
         ETTUN_ATTACHED_MARKER=f"ETTUN_ATTACHED:{token}",
@@ -3054,6 +3109,15 @@ def exchange(target):
         ETTUN_STOP_MARKER=f"ETTUN_STOP:{token}",
         ETTUN_STOPPED_MARKER=f"ETTUN_STOPPED:{token}",
     )
+    if target == os.getpid():
+        # A rejected attempt can exit just as its listener is being reaped.
+        # It must not deliver another wake during that wait.
+        subprocess.run(
+            [handler], input=b"wrong-token\n", env=environment,
+            stdout=subprocess.PIPE, check=True, timeout=wait,
+        )
+        print(f"rejected parent-woken={int(bool(woken))}")
+        woken.clear()
     deadline = time.monotonic() + wait
     while True:
         probe = socket.socket()
@@ -3134,6 +3198,8 @@ for wake_relay in "${ettun_relays[@]}"; do
   wake_result=$(_wake_guard_exchange "$wake_relay" \
     "$(command -v "$wake_relay")" "$wake_handler" "$wake_dir" \
     cccccccccccccccccccccccccccccccc 2>&1) || true
+  _assert_contains "supervisor wake ($wake_relay): rejected input sends no wake" \
+    "rejected parent-woken=0" "$wake_result"
   _assert_contains "supervisor wake ($wake_relay): reaches the supervisor" \
     "parent handshake=ok parent-woken=1 bystander-woken=0" "$wake_result"
   _assert_contains "supervisor wake ($wake_relay): spares a recycled PID" \

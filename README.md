@@ -100,6 +100,12 @@ ET is disconnected and graceful cleanup is waiting for it to reconnect, press
 `Ctrl-C` again to force local teardown. `Ctrl-Z` is intentionally ignored: the
 control stream must stay alive for the remote relay's lifetime.
 
+After bootstrap, the remote supervisor waits up to 120 seconds of polling
+for the client to confirm its control stream. Rejected handshakes share
+that budget. If the client disappears during startup, the supervisor
+releases its listeners and reports an attachment timeout. This limit
+ends at confirmation. Established tunnels can still resume after an outage.
+
 ## Requirements
 
 The client needs:
