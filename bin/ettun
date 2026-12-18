@@ -972,7 +972,7 @@ ettun_state=\$ettun_root/\$ettun_key
 ettun_owner=\$ettun_state/owner
 ettun_owner_tmp=\$ettun_state/owner.\$ettun_token.tmp
 ettun_control_file=\$ettun_state/control
-ettun_control_gate=\$ettun_state/control-ready
+ettun_control_gate=\$ettun_state/control-ready.\$ettun_token
 ettun_control_handler=\$ettun_state/control-handler
 ettun_stop_file=\$ettun_state/stop
 ettun_stop_gate=\$ettun_state/stop-ready
@@ -1223,8 +1223,13 @@ if [ -d "\$ettun_state" ]; then
       kill_recorded_listener "\$current_stop_pid" "\$current_stop_port"
       kill_recorded_listener "\$current_control_pid" "\$current_control_port"
       kill_recorded_listener "\$current_reverse_pid" "\$current_reverse_port"
+      # A stale owner can predate attempt-specific gates.
+      case "\$current_token" in
+        ''|*[!a-f0-9]*) ;;
+        *) rm -f "\$ettun_state/control-ready.\$current_token" ;;
+      esac
       rm -f "\$ettun_owner" "\$ettun_owner_tmp" \
-        "\$ettun_control_file" "\$ettun_control_gate" \
+        "\$ettun_control_file" "\$ettun_state/control-ready" \
         "\$ettun_control_handler" \
         "\$ettun_stop_file" "\$ettun_stop_gate" \
         "\$ettun_relay_gate"
@@ -1335,31 +1340,26 @@ received_token=
 IFS= read -r received_token || :
 # A full stop marker is a pre-attachment shutdown request. A bare token starts
 # the attach/confirm handshake and holds stdin open as a connection-liveness
-# lease. Unknown input is recorded so the supervisor can reject and recreate the
-# listener without accepting an unauthenticated client.
+# lease. The handler and the timeout compete for the same gate. Renaming it
+# publishes the token atomically. If expiry unlinked it first, never acknowledge.
 if [ "\$received_token" = "\$ETTUN_STOP_MARKER" ]; then
-  control_tmp=\$ETTUN_CONTROL_FILE.\$\$
-  printf '%s\n' "\$ETTUN_TOKEN" >"\$control_tmp" || exit 74
-  mv "\$control_tmp" "\$ETTUN_CONTROL_FILE" || exit 74
+  mv "\$ETTUN_CONTROL_GATE" "\$ETTUN_CONTROL_FILE" 2>/dev/null || exit 74
   printf '%s\n' "\$ETTUN_STOPPED_MARKER" || exit 0
 elif [ "\$received_token" = "\$ETTUN_TOKEN" ]; then
   printf '%s\n' "\$ETTUN_ATTACHED_MARKER" || exit 0
   received_confirm=
   IFS= read -r received_confirm || exit 0
   [ "\$received_confirm" = "\$ETTUN_CONFIRM_MARKER" ] || exit 0
+  mv "\$ETTUN_CONTROL_GATE" "\$ETTUN_CONTROL_FILE" 2>/dev/null || exit 74
   printf '%s\n' "\$ETTUN_CONFIRMED_MARKER" || exit 0
-  control_tmp=\$ETTUN_CONTROL_FILE.\$\$
-  printf '%s\n' "\$received_token" >"\$control_tmp" || exit 74
-  mv "\$control_tmp" "\$ETTUN_CONTROL_FILE" || exit 74
   while IFS= read -r _; do :; done
 else
-  control_tmp=\$ETTUN_CONTROL_FILE.\$\$
-  printf '%s\n' "\$received_token" >"\$control_tmp" || exit 74
-  mv "\$control_tmp" "\$ETTUN_CONTROL_FILE" || exit 74
+  printf 'invalid\n' >"\$ETTUN_CONTROL_FILE" || exit 74
 fi
 ETTUN_HANDLER
 chmod 700 "\$ettun_control_handler" || fatal 74 control-handler
 export ETTUN_CONTROL_FILE="\$ettun_control_file"
+export ETTUN_CONTROL_GATE="\$ettun_control_gate"
 export ETTUN_TOKEN="\$ettun_token"
 export ETTUN_ATTACHED_MARKER="\$ettun_attached_marker"
 export ETTUN_CONTROL_MARKER="\$ettun_control_marker"
@@ -1523,6 +1523,10 @@ check_stop_listener() {
   fi
 }
 start_stop_listener
+# Bootstrap has finished, but the client can still disappear before it
+# holds a control stream. Share one wait budget across rejected handshakes.
+attach_seconds=120
+attach_left=\$((attach_seconds * ettun_hz))
 # Recreate the main control listener after invalid tokens. Once an authenticated
 # attachment is confirmed, keep that connection open; its EOF is the reliable
 # signal that ET disconnected and the supervisor may exit normally.
@@ -1552,7 +1556,7 @@ while data_relays_running; do
   if [ "\$pending_remote_signal" -ne 0 ]; then
     exit "\$pending_remote_signal"
   fi
-  : >"\$ettun_control_gate" || fatal 74 control-gate
+  printf '%s\n' "\$ettun_token" >"\$ettun_control_gate" || fatal 74 control-gate
   release_startup_lock
   control_attached=0
   control_invalid=0
@@ -1568,16 +1572,20 @@ while data_relays_running; do
       fi
       break
     fi
+    if [ "\$attach_left" -le 0 ]; then break; fi
     # A client normally attaches within moments. Poll quickly for five
     # seconds, then back off to the 1 s a slow client always had; the
     # handler's wake still ends a nap as soon as a connection closes.
     if [ "\$control_polls" -lt \$((5 * ettun_hz)) ]; then
       control_polls=\$((control_polls + 1))
-      nap "\$ettun_poll" || :
+      if nap "\$ettun_poll"; then attach_left=\$((attach_left - 1)); fi
     else
-      nap 1 || :
+      if nap 1; then attach_left=\$((attach_left - ettun_hz)); fi
     fi
   done
+  if [ "\$attach_left" -le 0 ]; then
+    rm -f "\$ettun_control_gate" || fatal 74 control-gate
+  fi
   check_stop_listener
   if [ "\$control_attached" -eq 0 ] && \
     read_control_line "\$ettun_control_file" && \
@@ -1589,6 +1597,9 @@ while data_relays_running; do
     wait "\$control_pid" 2>/dev/null || :
     control_pid=
     fail_stopped_data_relay
+  fi
+  if [ "\$control_attached" -eq 0 ] && [ "\$attach_left" -le 0 ]; then
+    fatal 124 attachment-timeout
   fi
   if [ "\$control_attached" -eq 1 ]; then
     # This loop runs for the tunnel's lifetime, so keep its 1 s poll. When the
@@ -1618,12 +1629,16 @@ while data_relays_running; do
     fi
     exit 0
   fi
-  if [ "\$control_invalid" -eq 1 ]; then
-    continue
-  fi
-  if [ "\$control_status" -ne 0 ]; then
+  if [ "\$control_invalid" -eq 0 ] && [ "\$control_status" -ne 0 ]; then
     print_retry_marker
     exit 75
+  fi
+  # An immediate EOF can skip every nap. Bound those retries too.
+  sleep "\$ettun_poll"
+  attach_left=\$((attach_left - 1))
+  if [ "\$attach_left" -le 0 ]; then
+    check_stop_listener
+    fatal 124 attachment-timeout
   fi
 done
 fail_stopped_data_relay
