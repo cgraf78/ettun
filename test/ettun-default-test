@@ -3066,8 +3066,27 @@ rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
 # An interrupted start can leave the remote supervisor running with no
 # client, or with a client that never confirms. Shorten only the fixture's
 # attachment budget. The bootstrap and ordinary stop bounds stay unchanged.
+# The budget counts polls, and each poll runs several `ps`, which can take over
+# 0.1 s each on a host with thousands of processes. So give it very few polls,
+# and start them for the partial client only once it waits for confirmation.
+attach_budget_line='attach_left=$((attach_seconds * ettun_hz))'
+attach_poll_line='    if [ "$attach_left" -le 0 ]; then break; fi'
+attach_expire="$tmp/attach-expire"
+_assert_contains "abandoned: the real budget is 120 seconds of polls" \
+  $'\nattach_seconds=120\n' "$mixed_remote"
+_assert_contains "abandoned: finds the attachment budget" \
+  $'\n'"$attach_budget_line"$'\n' "$mixed_remote"
+_assert_contains "abandoned: finds the attachment poll" \
+  $'\n'"$attach_poll_line"$'\n' "$mixed_remote"
 for abandoned in absent partial; do
-  attach_case=${mixed_remote/attach_seconds=120/attach_seconds=$((2 * ETTUN_TEST_TIME_SCALE))}
+  if [[ $abandoned == absent ]]; then
+    attach_case=${mixed_remote/"$attach_budget_line"/attach_left=3}
+  else
+    rm -f "$attach_expire"
+    printf -v attach_expire_q '%q' "$attach_expire"
+    attach_expire_line="    if [ -e $attach_expire_q ] && [ \"\$attach_left\" -gt 1 ]; then attach_left=1; fi"
+    attach_case=${mixed_remote/"$attach_poll_line"/"$attach_expire_line"$'\n'"$attach_poll_line"}
+  fi
   rm -f "${remote_data_dir:?}"/* "$remote_fifos/$mixed_control.reply"
   _start_remote_supervisor "$attach_case" "$mixed_control" "$mixed_stop"
   _wait_for_file "$remote_data_dir/$mixed_reverse_port.pid" ||
@@ -3077,6 +3096,7 @@ for abandoned in absent partial; do
     printf '%s\n' "$mixed_token" >&9
     _wait_for_line "$remote_fifos/$mixed_control.reply" "ETTUN_ATTACHED:$mixed_token" ||
       _fail "abandoned partial: reaches confirmation wait"
+    : >"$attach_expire"
   fi
   if ! _wait_for_processes_stopped "$remote_pid"; then
     _fail "abandoned $abandoned: supervisor did not expire"
@@ -3226,7 +3246,6 @@ for order_listener in stop control; do
     "ETTUN_COLLISION:" "$(<"$tmp/remote.stderr")"
   rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
 done
-drain_bound=$((2 * ETTUN_TEST_TIME_SCALE))
 # Real relays: the control handler's wake must reach the supervisor through
 # each relay's actual process model, and only the supervisor.
 ettun_relays=()
@@ -3689,9 +3708,9 @@ _relay_only_bin() {
 }
 
 # Closing an attached control stream is how a client stops its tunnel, and the
-# supervisor must then exit well inside a caller's short stop bound. The
-# attached loop keeps a 1 s steady-state poll, stretched here far past that
-# bound, so only the handler's wake can end the drain in time.
+# supervisor must then exit at once. The attached loop keeps a 1 s steady-state
+# poll, stretched here far past the case's bound, so only the handler's wake can
+# end the drain in time.
 _remote_drain_exchange() {
   "$test_python" - "$@" <<'PY'
 import os
@@ -3846,6 +3865,9 @@ if command -v flock >/dev/null 2>&1; then
     done
   done
 
+  # A missed wake leaves the supervisor in a poll stretched to three times the
+  # shared wait, so half that wait tells the two apart however slow `ps` is.
+  drain_bound=$((WAIT_DEADLINE_SECONDS / 2))
   for drain_relay in "${ettun_relays[@]}"; do
     drain_bin=$(_relay_only_bin "$drain_relay" stretched)
     drain_cache="$tmp/drain-cache-$drain_relay"
