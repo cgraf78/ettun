@@ -220,6 +220,8 @@ _launch_sessions() {
   restart_record="$restart_dir/status/restarts"
   restart_claim="$test_home/state/ettun/active.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-$restart_port"
   mkdir -p "$restart_dir/status" "$restart_dir/tmp"
+  # ettun refuses a record that others could replace, whatever the umask.
+  chmod 0700 "$restart_dir/status"
   : >"$restart_dir/log"
   : >"$restart_dir/events"
   env PATH="${restart_path:+$restart_path:}$bin:$test_system_path" HOME="$test_home" \
@@ -458,8 +460,29 @@ _finish_sessions "reverse route"
 _assert_exit "reverse route: stops on request" 143 "$restart_exit"
 
 # The local port is taken while the tunnel is away. Only a real bind probe can
-# see that.
+# see that. Without perl, answer ettun's probe with the same bind in Python: the
+# fixture's own perl stub comes first and would hide ettun's fallback.
 restart_path=$perl_bin
+if [[ -z $real_perl ]]; then
+  restart_path="$tmp/restart-probe"
+  mkdir -p "$restart_path"
+  restart_probe="$tmp/restart-probe.py"
+  cat >"$restart_probe" <<'PY'
+import socket
+import sys
+
+probe = socket.socket()
+probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    probe.bind(("127.0.0.1", int(sys.argv[-1])))
+    probe.listen(1)
+except OSError:
+    sys.exit(3)
+PY
+  printf -v restart_probe_q '%q' "$restart_probe"
+  _write_stub "$restart_path/perl" \
+    "exec \"\$ETTUN_TEST_PYTHON\" $restart_probe_q \"\$@\""
+fi
 _start_sessions "busy hold"
 restart_path=""
 if _wait_for_line_containing "$restart_dir/stderr" \
