@@ -35,6 +35,17 @@ FOREGROUND_GATE_TIMEOUT=10
 REMOTE_COMMAND_MAX_BYTES=3072
 # EX_UNAVAILABLE: the transport ended cleanly before the tunnel was ready.
 UNATTACHED_STATUS=69
+# EX_CONFIG: a launch gate refused. Repeating it cannot help.
+REFUSED_STATUS=78
+RESTART_MAX_DELAY=30
+RESTART_STABLE_SECONDS=60
+# Nobody watches a restart, so end one that hangs and try again. A first start
+# has no such limit, because it can be waiting for the user to log in.
+# ETTUN_INTERNAL_RESTART_ATTACH_SECONDS is an undocumented test hook.
+RESTART_ATTACH_SECONDS=${ETTUN_INTERNAL_RESTART_ATTACH_SECONDS:-120}
+[[ "$RESTART_ATTACH_SECONDS" =~ ^[0-9]+$ ]] || RESTART_ATTACH_SECONDS=120
+# The control helper's exit status once its session was ready.
+ATTACHED_STATUS=10
 # ET types --command into a login shell it has already started, so a startup
 # file that attaches to a multiplexer first would receive the command instead.
 # ET 7.0 and 7.1 both start the session's etterminal through the SSH bootstrap
@@ -352,8 +363,13 @@ Orchestrators may set ETTUN_REMOTE_PORT_SLOT_V1 to an integer from 0 through
 palettes across all five connection attempts. A caller which has already
 authenticated an adapter's capabilities may set
 ETTUN_TRANSPORT_SINGLE_INVOCATION_V1=1 to disable adapter reinvocation.
+Setting ETTUN_SESSION_RESTART_V1 to the absolute path of a status record in a
+private directory restarts a session that ends after it was ready, for example
+because the ET server rebooted. The transport of every restart runs with
+ETTUN_UNATTENDED=1 and must not prompt.
 
 Provider contract: remote-port-slot-v1
+Provider contract: session-restart-v1
 EOF
 }
 
@@ -1771,6 +1787,13 @@ stop_token=""
 bootstrap_payload=""
 runtime_dir=""
 control_attached=0
+session_attached=0
+restart_record=""
+restart_count=0
+restart_delay=0
+ever_attached=0
+tunnel_claim=""
+tunnel_nonce=""
 
 # These globals are the launcher's cleanup ledger. Signal and EXIT traps can run
 # between any two startup steps, so each PID/marker is published immediately
@@ -1900,7 +1923,14 @@ stop_transport() {
   trap 'force_stop 130' INT
   trap 'force_stop 143' TERM
 
-  [[ -n "$transport_pid" ]] || exit "$status"
+  if [[ -z "$transport_pid" ]]; then
+    # This can interrupt a nap between two sessions.
+    clear_read_timeout
+    exit "$status"
+  fi
+  # The helper acts only on this file, so put back a directory that a cleaner
+  # of old temporary files removed.
+  [[ -d "$runtime_dir" ]] || mkdir -m 700 "$runtime_dir" 2>/dev/null || true
   : >"$runtime_dir/control.stop"
 
   if ((control_attached == 1)) || [[ -e "$runtime_dir/control.attached" ]]; then
@@ -2008,6 +2038,15 @@ cleanup_local() {
     kill -KILL "$stderr_pid" 2>/dev/null || true
     wait "$stderr_pid" 2>/dev/null || true
   fi
+  # A stop can land between writing a record and renaming it into place.
+  [[ -z "$restart_record" ]] ||
+    remove_existing "$restart_record" "$restart_record.tmp"
+  if [[ -n "$tunnel_claim" ]]; then
+    remove_existing "$tunnel_claim.$$"
+    if owns_tunnel; then
+      remove_existing "$tunnel_claim"
+    fi
+  fi
   if [[ -n "$runtime_dir" ]]; then
     # The worker normally consumes its status files, but Ctrl-C/SIGKILL can end
     # it before or during publication. Kill the process tree first so no writer
@@ -2017,7 +2056,8 @@ cleanup_local() {
       "$runtime_dir/stdout.fifo" "$runtime_dir/stderr.fifo" \
       "$runtime_dir/transport.pid" "$runtime_dir/control.attached" \
       "$runtime_dir/control.connected" \
-      "$runtime_dir/control.stop" "$runtime_dir/transport.foreground" \
+      "$runtime_dir/control.stop" "$runtime_dir/transport.expired" \
+      "$runtime_dir/transport.foreground" \
       "$runtime_dir/transport.foreground.failed" \
       "$runtime_dir/transport.interrupted" "$runtime_dir/transport.ready" \
       "$runtime_dir/transport.status" \
@@ -2025,6 +2065,88 @@ cleanup_local() {
       "$runtime_dir/nap.fifo" "$runtime_dir/nap.on"
     rmdir "$runtime_dir" 2>/dev/null || true
   fi
+}
+
+# Succeeds if only this user can add or replace files in DIR.
+private_dir() {
+  local listing
+
+  [[ -d "$1" && -O "$1" && -w "$1" ]] || return 1
+  listing=$(ls -ldL -- "$1" 2>/dev/null) || return 1
+  [[ "$listing" == d????-??-* ]]
+}
+
+# Record this launch as the tunnel's current owner. Another launch with the same
+# key asks our remote supervisor to stop, which looks like any other ended
+# session from here. The record is what keeps us from restarting and taking the
+# tunnel back. The key includes this client's identity, so both launches share
+# this state directory.
+claim_tunnel() {
+  local state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/ettun"
+
+  if [[ ! -d "$state_dir" ]]; then
+    [[ -n "$restart_record" ]] || return 0
+    mkdir -p "$state_dir" || return 1
+  fi
+  tunnel_nonce="$$-$RANDOM-$RANDOM-$RANDOM"
+  tunnel_claim="$state_dir/active.$tunnel_key"
+  if ! { printf '%s\n' "$tunnel_nonce" >"$tunnel_claim.$$" &&
+    mv -f "$tunnel_claim.$$" "$tunnel_claim"; } 2>/dev/null; then
+    remove_existing "$tunnel_claim.$$"
+    tunnel_claim=""
+    return 1
+  fi
+}
+
+# A missing record names nobody else.
+owns_tunnel() {
+  local owner=""
+
+  [[ -r "$tunnel_claim" ]] || return 0
+  IFS= read -r owner <"$tunnel_claim" || true
+  [[ -z "$owner" || "$owner" == "$tunnel_nonce" ]]
+}
+
+# Restarts begin only after a first session was ready, so a wrong host or a
+# failed first login still ends the launch at once.
+can_restart() {
+  [[ -n "$restart_record" ]] && ((ever_attached == 1))
+}
+
+# Another launch owns this tunnel now, so the session that ended was replaced.
+exit_if_replaced() {
+  owns_tunnel && return 0
+  printf 'ettun: another launch took over this tunnel; not restarting\n' >&2
+  tunnel_claim=""
+  exit 0
+}
+
+# Wait before the next session. The delay doubles up to its maximum, and starts
+# over after a session that stayed up. Up to a second of jitter keeps several
+# tunnels to one server from returning together.
+wait_to_restart() {
+  local reason="$1" left
+
+  exit_if_replaced
+  restart_count=$((restart_count + 1))
+  restart_delay=$((restart_delay == 0 ? 1 : restart_delay * 2))
+  ((restart_delay <= RESTART_MAX_DELAY)) || restart_delay=$RESTART_MAX_DELAY
+  printf 'ettun: %s; restarting in %ss (restart %s)\n' \
+    "$reason" "$restart_delay" "$restart_count" >&2
+  if ! { printf 'restarting\t%s\n' "$restart_count" >"$restart_record.tmp" &&
+    mv -f "$restart_record.tmp" "$restart_record"; } 2>/dev/null; then
+    printf 'ettun: could not record the restart\n' >&2
+  fi
+  export ETTUN_UNATTENDED=1
+  # Short slices: a stop ends the wait at once, but without builtin naps the
+  # interrupted sleep can outlive this process by one slice.
+  for ((left = restart_delay; left > 0; left--)); do
+    nap 1
+  done
+  nap "0.$((RANDOM % 9 + 1))"
+  # The other launch can have started during the wait. It may still be
+  # connecting, and another session here would stop it.
+  exit_if_replaced
 }
 
 control_handoff_helper() {
@@ -2036,6 +2158,7 @@ control_handoff_helper() {
   local confirmed_marker="ETTUN_CONFIRMED:$stop_token"
   local child_pid="" cleanup_deadline cleanup_rounds foreground_pgid received_reply
   local foreground_deadline=$((SECONDS + FOREGROUND_GATE_TIMEOUT))
+  local attach_deadline=$((SECONDS + RESTART_ATTACH_SECONDS))
   local connect_seen=0 connect_nap=0.25 connect_nap_cs=0
 
   trap '' HUP INT TERM
@@ -2093,6 +2216,15 @@ control_handoff_helper() {
       return 0
     fi
     process_is_live "$child_pid" "$connect_nap_cs" || return 0
+    if ((restart_count > 0 && SECONDS >= attach_deadline)); then
+      printf 'ettun: the restarted session was not ready after %ss; ending it\n' \
+        "$RESTART_ATTACH_SECONDS" >&2
+      : >"$runtime_dir/transport.expired"
+      # An adapter can have children in other process groups, and one that
+      # survived would hold the output FIFOs open.
+      kill_transport_tree "$child_pid"
+      return 0
+    fi
     if open_control_stream; then
       connect_seen=1
       # Proof that the transport's control listener bound; a later failure
@@ -2113,8 +2245,10 @@ control_handoff_helper() {
               # terminal sessions, stop the group immediately afterward so the
               # launcher can observe the marker and perform one ordered bg/CONT.
               : >"$runtime_dir/control.attached"
+              [[ -z "$restart_record" ]] || remove_existing "$restart_record"
               if ((stop_for_handoff == 1)); then
-                kill -STOP -- "-$child_pid" 2>/dev/null || return 1
+                kill -STOP -- "-$child_pid" 2>/dev/null ||
+                  return "$ATTACHED_STATUS"
               fi
               while kill -0 "$child_pid" 2>/dev/null &&
                 [[ ! -e "$runtime_dir/control.stop" ]]; do
@@ -2141,7 +2275,7 @@ control_handoff_helper() {
                   nap 0.1
                 done
               fi
-              return 0
+              return "$ATTACHED_STATUS"
             fi
           fi
         elif [[ "$received_reply" == "$bootstrap_marker" ]]; then
@@ -2169,11 +2303,13 @@ run_transport() {
   local worker_ready_deadline=0 worker_ready_timed_out=0
   local pre_attach_stop_signal=""
   local transport_job="" transport_reaped=0 use_terminal_handoff=0
+  local helper_status=0
 
   # tee processes drain adapter output into searchable logs without stealing its
   # controlling terminal. Keep stdin on fd 8 so the worker can authenticate
   # directly even though stdout/stderr pass through FIFOs.
   control_attached=0
+  session_attached=0
   collision_seen=0
   fatal_status=''
   # Each attempt runs this once. A retry removes the previous attempt's FIFOs
@@ -2224,7 +2360,8 @@ run_transport() {
   [[ -t 8 ]] && use_terminal_handoff=1
   remove_existing "$runtime_dir/transport.pid" "$runtime_dir/control.attached" \
     "$runtime_dir/control.connected" \
-    "$runtime_dir/control.stop" "$runtime_dir/transport.foreground" \
+    "$runtime_dir/control.stop" "$runtime_dir/transport.expired" \
+    "$runtime_dir/transport.foreground" \
     "$runtime_dir/transport.foreground.failed" \
     "$runtime_dir/transport.interrupted" "$runtime_dir/transport.ready"
   set -m
@@ -2246,6 +2383,10 @@ run_transport() {
     printf 'ettun: could not identify the transport job\n' >&2
     kill_transport_tree "$transport_pid"
     set +m
+    # Leave no trap that only sets a flag: a restart would lose the signal.
+    transport_pid=""
+    install_stop_traps
+    ((pending_signal == 0)) || stop_transport "$pending_signal"
     return 1
   fi
   printf '%s\n' "$transport_pid" >"$runtime_dir/transport.pid"
@@ -2357,7 +2498,9 @@ run_transport() {
         TTIN | TSTP)
           ;;
         *)
-          printf 'ettun: transport stopped unexpectedly before control attachment\n' >&2
+          # The helper stops an expired restart just before it kills it.
+          [[ -e "$runtime_dir/transport.expired" ]] ||
+            printf 'ettun: transport stopped unexpectedly before control attachment\n' >&2
           : >"$runtime_dir/control.stop"
           kill_transport_tree "$transport_pid"
           wait "$transport_job" 2>/dev/null || true
@@ -2449,7 +2592,10 @@ run_transport() {
     if ((signal_status != 0)); then
       stop_control_helper_now
     else
-      wait "$control_helper_pid" 2>/dev/null || true
+      # The helper's own word outlives the marker file, which a cleaner of old
+      # temporary files can remove during a long session.
+      wait "$control_helper_pid" 2>/dev/null || helper_status=$?
+      ((helper_status != ATTACHED_STATUS)) || session_attached=1
       control_helper_pid=""
       control_helper_job=""
     fi
@@ -2588,9 +2734,18 @@ if [[ ${ETTUN_TRANSPORT_SINGLE_INVOCATION_V1+x} == x ]]; then
     die_usage "invalid single-invocation transport assertion"
   transport_single_invocation_hint=1
 fi
+if [[ ${ETTUN_SESSION_RESTART_V1+x} == x ]]; then
+  restart_record=$ETTUN_SESSION_RESTART_V1
+  if [[ "$restart_record" != /* || "$restart_record" == *[[:cntrl:]]* ||
+    -d "$restart_record" ]] || ! private_dir "${restart_record%/*}"; then
+    die_usage "invalid session restart record: $restart_record"
+  fi
+  remove_existing "$restart_record" "$restart_record.tmp"
+fi
 # The slot belongs to the engine. A selected transport adapter receives only
 # its documented argv and cannot silently reinterpret provider coordination.
-unset ETTUN_REMOTE_PORT_SLOT_V1 ETTUN_TRANSPORT_SINGLE_INVOCATION_V1
+unset ETTUN_REMOTE_PORT_SLOT_V1 ETTUN_TRANSPORT_SINGLE_INVOCATION_V1 \
+  ETTUN_SESSION_RESTART_V1 ETTUN_UNATTENDED
 
 if [[ -n "${ETTUN_TRANSPORT:-}" && $jump_host_set -eq 1 ]]; then
   die_usage "--jump-host requires stock ET"
@@ -2663,13 +2818,20 @@ umask 077
 # All cross-process coordination is private to this invocation. Preserve the
 # original stdin on fd 8 before FIFOs and job control rearrange other descriptors;
 # interactive adapters must still read directly from the user's controlling TTY.
-runtime_dir=$(mktemp -d "${TMPDIR:-/tmp}/ettun.XXXXXX") || {
-  printf 'ettun: could not create private runtime directory\n' >&2
-  exit 1
+make_runtime_dir() {
+  runtime_dir=$(mktemp -d "${TMPDIR:-/tmp}/ettun.XXXXXX") || {
+    printf 'ettun: could not create private runtime directory\n' >&2
+    return 1
+  }
 }
+make_runtime_dir || exit 1
 exec 8<&0
 trap cleanup_local EXIT
 install_stop_traps
+claim_tunnel || [[ -z "$restart_record" ]] || {
+  printf 'ettun: could not record ownership of this tunnel\n' >&2
+  exit 1
+}
 
 if ((local_enabled == 1)); then
   printf 'ettun: localhost:%s -> %s:%s via %s (ET; Ctrl-C to stop)\n' \
@@ -2683,9 +2845,21 @@ fi
 # A remote port can become busy between selection and listener bind. Each attempt
 # gets a distinct relay/control/stop tuple and token; retry only a token-matched
 # collision marker, never an arbitrary ET or adapter failure.
-for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++)); do
+#
+# A session that ends after it was ready starts this over when restarts are on.
+# The port round keeps advancing then, because the server can still hold the
+# ports of the session that ended.
+port_round=0
+for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++,
+port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
+  if can_restart && ((local_enabled == 1)) &&
+    port_bind_refused "$local_port"; then
+    wait_to_restart "localhost:$local_port is in use"
+    attempt=-1
+    continue
+  fi
   if [[ -n $remote_port_slot ]]; then
-    palette_index=$((attempt * REMOTE_PORT_ROLE_COUNT))
+    palette_index=$((port_round * REMOTE_PORT_ROLE_COUNT))
     relay_port=$((RELAY_PORT_MIN +
       palette_index * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
     control_remote_port=$((RELAY_PORT_MIN + (
@@ -2695,7 +2869,7 @@ for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++)); do
     reverse_transport_port=$((RELAY_PORT_MIN + (
       palette_index + 3) * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
   else
-    relay_index=$(((port_seed + attempt * RELAY_PORT_STRIDE) % RELAY_PORT_SPAN))
+    relay_index=$(((port_seed + port_round * RELAY_PORT_STRIDE) % RELAY_PORT_SPAN))
     relay_port=$((RELAY_PORT_MIN + relay_index))
     control_remote_port=$((RELAY_PORT_MIN + (
       relay_index + CONTROL_PORT_OFFSET) % RELAY_PORT_SPAN))
@@ -2725,13 +2899,18 @@ for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++)); do
   fi
   choose_status=0
   control_local_port=$(choose_local_control_port \
-    "$port_seed" "$attempt" "$remote_port_slot") || choose_status=$?
+    "$port_seed" "$port_round" "$remote_port_slot") || choose_status=$?
   # Only the first choice may use the startup snapshot. Drop it here, after
   # whichever attempt made that choice (attempt 0 can be skipped above) and
   # whatever its outcome, so retries and the checks after a transport
   # failure probe afresh.
   clear_port_snapshot
-  ((choose_status == 0)) || exit 1
+  if ((choose_status != 0)); then
+    can_restart || exit 1
+    wait_to_restart "no local control port is free"
+    attempt=-1
+    continue
+  fi
   stop_token=$(random_hex) || {
     printf 'ettun: could not generate a stop token\n' >&2
     exit 1
@@ -2763,6 +2942,14 @@ for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++)); do
 
   export ETTUN_RETRY_MARKER="$retry_marker"
   ((signal_status == 0)) || exit "$signal_status"
+  # A cleaner of old temporary files can remove it during a long session.
+  if [[ ! -d "$runtime_dir" ]] && ! make_runtime_dir; then
+    can_restart || exit 1
+    wait_to_restart "there is no runtime directory"
+    attempt=-1
+    continue
+  fi
+  session_started=$SECONDS
   run_transport "$tunnel_spec" "$reverse_tunnel_spec" "$remote_command" \
     "$retry_marker"
 
@@ -2773,6 +2960,19 @@ for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++)); do
   if ((signal_status != 0)); then
     exit "$signal_status"
   fi
+  if ((session_attached == 1)); then
+    ever_attached=1
+    if ((SECONDS - session_started >= RESTART_STABLE_SECONDS)); then
+      restart_delay=0
+    fi
+  fi
+  if can_restart && ((transport_status != REFUSED_STATUS)); then
+    # Every cause gets the same treatment: ET exits 0 when the server no longer
+    # knows the session, and nonzero while it cannot be reached.
+    wait_to_restart "the session on $via_host ended"
+    attempt=-1
+    continue
+  fi
   if [[ -n "$fatal_status" ]]; then
     exit "$fatal_status"
   fi
@@ -2781,14 +2981,12 @@ for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++)); do
     # ET exits 0 when the remote command ends, whatever its status, and a 7.0
     # client shows none of its output. Without this, a tunnel that never came up
     # looks like one that was closed.
-    if ((transport_status == 0)) &&
-      [[ ! -e "$runtime_dir/control.attached" ]]; then
+    if ((transport_status == 0 && session_attached == 0)); then
       printf 'ettun: the session on %s ended before the tunnel was ready; an earlier copy of this tunnel may not have stopped there\n' \
         "$via_host" >&2
       exit "$UNATTACHED_STATUS"
     fi
-    if ((transport_status == 0)) ||
-      [[ -e "$runtime_dir/control.attached" ]]; then
+    if ((transport_status == 0 || session_attached == 1)); then
       exit "$transport_status"
     fi
     # The probes above only narrow a race: a socket can claim a local port

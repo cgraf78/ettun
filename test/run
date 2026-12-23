@@ -33,6 +33,7 @@ for suite in \
   "$ROOT/test/install-test" \
   "$ROOT/test/ettun-collision-test" \
   "$ROOT/test/ettun-custom-test" \
+  "$ROOT/test/ettun-restart-test" \
   "$ROOT/test/ettun-default-test"; do
   "$suite"
 done
