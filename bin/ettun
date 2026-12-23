@@ -119,6 +119,28 @@ nap() {
   return 0
 }
 
+# Pause like nap, for a loop in which a child of this process is likely to exit.
+# In Bash 5.0 and 5.1 a timed read can miss its own timeout when a child exits
+# just as it expires, and then it never returns. A subshell without children
+# takes the read here, and this process waits for it, which a child's exit
+# cannot break. The subshell gives up stdout so that it cannot hold a caller's
+# pipe open after a forced stop.
+nap_among_children() {
+  local nap_status=0
+
+  if ((nap_enabled == 0)); then
+    nap "$1"
+    return
+  fi
+  (read -r -t "$1" -u 6 _) >/dev/null 2>&1 &
+  wait "$!" 2>/dev/null || nap_status=$?
+  # A timeout or a signal ends above 128. Anything else means that fd 6 is
+  # unusable, so pause with the fallback as nap does.
+  ((nap_status <= 128)) || return 0
+  nap_enabled=0
+  nap "$1"
+}
+
 # Discard the timer of a timed `read` that a trap abandoned. A trap that exits
 # from inside `read -t` (a nap, or stop_transport's control reads) leaves that
 # read's timeout armed: Bash 5.1 keeps its SIGALRM pending, and later Bashes
@@ -1945,11 +1967,8 @@ finish_control_helper() {
     # after that waits for something no signal can hurry, perhaps for as long as
     # the session runs, so stop spending CPU on it.
     ((SECONDS < slow_after)) || pause=0.25
-    # Not nap: in Bash 5.1 a timed read can miss its own timeout when a child
-    # exits just as it expires, and then it never returns. The helper exits
-    # during this wait every time, so that did happen here, about once in two
-    # thousand waits.
-    launcher_sleep "$pause"
+    # The helper exits during this wait every time.
+    nap_among_children "$pause"
   done
 }
 
@@ -2036,7 +2055,7 @@ stop_transport() {
         printf 'ettun: waiting for ET cleanup; press Ctrl-C again to force stop\n' >&2
         hint_at=0
       fi
-      nap 0.1
+      nap_among_children 0.1
     done
     return
   fi
@@ -2090,10 +2109,10 @@ stop_transport() {
       # Only force_stop, which exits (after clearing the read's timer), can
       # interrupt these naps.
       if ((stop_connected == 1)); then
-        nap 0.1
+        nap_among_children 0.1
       else
         wait_count=$((wait_count + 1))
-        nap 0.25
+        nap_among_children 0.25
       fi
     done
   fi

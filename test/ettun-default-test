@@ -1251,6 +1251,31 @@ _snapshot_static_checks() {
       "$ETTUN_TEST_ROOT/test/ettun-fixture.sh")"
 }
 
+# Children exit while ettun stops, and a plain nap can then hang on Bash 5.0 and
+# 5.1. The hang is far too rare to provoke here, so check the callers instead.
+_stop_nap_static_checks() {
+  local name body
+
+  for name in stop_transport finish_control_helper; do
+    body=$(_function_body "$name")
+    _assert_eq "stop nap static: $name takes no plain nap" "" \
+      "$(grep -E '(^|[^a-z_])(nap|launcher_sleep|sleep) ' <<<"$body" | grep -v '^ *#')"
+    _assert_contains "stop nap static: $name pauses among its children" \
+      "nap_among_children " "$body"
+  done
+}
+
+# Run bin/ettun's own nap_among_children with fd 6 at EOF, as if the nap FIFO
+# were lost. Print how the pause was taken and whether naps stay enabled.
+_lost_nap_unit() {
+  {
+    printf 'nap() { printf "nap %%s enabled=%%s\\n" "$1" "$nap_enabled"; }\n'
+    printf 'nap_among_children() {\n'
+    _function_body nap_among_children
+    printf '}\nnap_enabled=1\nexec 6</dev/null\nnap_among_children 0.1\n'
+  } | "$BASH"
+}
+
 # Run bin/ettun's own take_port_snapshot and read_lsof_endpoints in a
 # scratch Bash, with lsof and the gate stubbed. With PARSE "fail" the parse
 # stands in for a here-string that cannot be created (a full /tmp), which
@@ -1314,6 +1339,9 @@ echo ""
 echo "=== ettun socket-table snapshot without ss ==="
 
 _snapshot_static_checks
+_stop_nap_static_checks
+_assert_eq "stop nap: a lost FIFO falls back to a real pause" \
+  "nap 0.1 enabled=0" "$(_lost_nap_unit)"
 _snapshot_unit_checks
 if [[ -n "$real_perl" ]]; then
   _snapshot_cases
