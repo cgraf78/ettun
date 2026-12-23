@@ -1,0 +1,572 @@
+#!/usr/bin/env bash
+# ettun-restart-test - automatic restart of a session that was ready and ended.
+
+# shellcheck disable=SC2016,SC2154
+# shellcheck source=ettun-fixture.sh
+. "$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ettun-fixture.sh"
+
+echo "=== ettun session restart ==="
+
+# One word of ETTUN_TEST_SESSIONS scripts each invocation; the last repeats.
+#   end      becomes ready, then exits 0, as ET does once a rebooted server no
+#            longer knows its session
+#   busy     like end, but leaves a listener on the local port for a while
+#   replaced like end, after another launch claimed the tunnel
+#   unmarked like end, after a temporary-file cleaner removed the marker that
+#            says the session was ready
+#   wiped    like end, after it removed the whole runtime directory
+#   gone     like wiped, but stays up
+#   hang     never becomes ready
+#   detached like hang, with a child in its own process group
+#   hold     becomes ready and stays up until ettun closes the control stream
+#   fail     cannot reach the server
+#   refuse   a launch gate refuses
+session_helper="$tmp/session.py"
+cat >"$session_helper" <<'PY'
+import glob
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+mode, mapping, token = sys.argv[1:]
+if mode == "detached":
+    child = os.fork()
+    if child == 0:
+        os.setpgid(0, 0)
+        signal.pause()
+    os.waitpid(child, 0)
+if mode == "hang":
+    signal.pause()
+wait = float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20"))
+control = int(mapping.split(",")[-1].split(":")[0])
+
+
+def record(event):
+    with open(os.environ["ETTUN_TEST_EVENTS"], "a") as events:
+        events.write(f"{mode} {event}\n")
+
+
+# ET needs the terminal's foreground before it is ready, for a login prompt.
+if os.isatty(0):
+    record("foreground" if os.tcgetpgrp(0) == os.getpgrp() else "background")
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", control))
+listener.listen(1)
+listener.settimeout(wait)
+connection, _ = listener.accept()
+connection.settimeout(wait)
+reader = connection.makefile("rb")
+connection.sendall(b"ETTUN_CONTROL\n")
+if reader.readline() != f"{token}\n".encode():
+    sys.exit(97)
+connection.sendall(f"ETTUN_ATTACHED:{token}\n".encode())
+if reader.readline() != f"ETTUN_CONFIRM:{token}\n".encode():
+    sys.exit(97)
+if mode == "replaced":
+    with open(os.environ["ETTUN_TEST_CLAIM"], "w") as claim:
+        claim.write("another-launch\n")
+connection.sendall(f"ETTUN_CONFIRMED:{token}\n".encode())
+if mode == "hold":
+    record("ready")
+    connection.settimeout(None)
+    reader.read()
+    sys.exit(0)
+# ettun publishes attachment after this reply. End only once it has.
+runtime = os.environ["TMPDIR"]
+deadline = time.monotonic() + wait
+while not (attached := glob.glob(f"{runtime}/ettun.*/control.attached")):
+    if time.monotonic() >= deadline:
+        sys.exit(96)
+    time.sleep(0.01)
+if mode == "unmarked":
+    os.remove(attached[0])
+if mode in ("wiped", "gone"):
+    shutil.rmtree(os.path.dirname(attached[0]))
+if mode == "gone":
+    record("ready")
+    connection.settimeout(None)
+    reader.read()
+    sys.exit(0)
+if mode == "busy":
+    local = int(mapping.split(",")[0].split(":")[0])
+    holder = socket.socket()
+    holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    holder.bind(("127.0.0.1", local))
+    holder.listen(1)
+    # Hold it until the test has seen ettun find it busy.
+    hold = (
+        "import os, sys, time\n"
+        "end = time.monotonic() + float(sys.argv[2])\n"
+        "while not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
+        "    time.sleep(0.05)\n"
+    )
+    subprocess.Popen(
+        [sys.executable, "-c", hold, os.environ["ETTUN_TEST_RELEASE"], str(wait)],
+        pass_fds=[holder.fileno()], start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+print("Session terminated")
+PY
+printf -v session_helper_q '%q' "$session_helper"
+_write_stub "$bin/session-transport" \
+  'case $1 in' \
+  '  --ettun-capabilities) printf "connect-v2\n"; exit 0 ;;' \
+  '  --ettun-connect-v2) shift ;;' \
+  'esac' \
+  "session_helper=$session_helper_q" \
+  'read -r -a sessions <<<"$ETTUN_TEST_SESSIONS"' \
+  'count=0' \
+  '[[ ! -r "$ETTUN_TEST_COUNT" ]] || read -r count <"$ETTUN_TEST_COUNT"' \
+  'printf "%s\n" "$((count + 1))" >"$ETTUN_TEST_COUNT"' \
+  '((count < ${#sessions[@]})) || count=$((${#sessions[@]} - 1))' \
+  'session=${sessions[count]}' \
+  'token=${ETTUN_RETRY_MARKER#ETTUN_COLLISION:}' \
+  'printf "%s unattended=%s restart=%s %s\n" "$session" "${ETTUN_UNATTENDED:-}" "${ETTUN_SESSION_RESTART_V1:-}" "$2" >>"$ETTUN_TEST_LOG"' \
+  'case $session in' \
+  '  fail) printf "could not reach the server\n" >&2; exit 1 ;;' \
+  '  refuse) exit 78 ;;' \
+  'esac' \
+  'exec "$ETTUN_TEST_PYTHON" "$session_helper" "$session" "$2" "${token%%:*}"'
+
+# Runs a command on its own terminal, and types Ctrl-C once FILE holds TEXT.
+terminal_driver="$tmp/terminal.py"
+cat >"$terminal_driver" <<'PY'
+import fcntl
+import os
+import pty
+import select
+import signal
+import sys
+import termios
+import time
+
+path, text, *command = sys.argv[1:]
+deadline = time.monotonic() + float(os.environ["ETTUN_TEST_WAIT_SECONDS"])
+master, slave = pty.openpty()
+child = os.fork()
+if child == 0:
+    os.close(master)
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    for fd in range(3):
+        os.dup2(slave, fd)
+    os.close(slave)
+    # A background job starts with Ctrl-C ignored, and Bash cannot trap that.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.execvp(command[0], command)
+os.close(slave)
+
+
+def found():
+    try:
+        with open(path) as events:
+            return text in events.read()
+    except FileNotFoundError:
+        return False
+
+
+typed = False
+while True:
+    if select.select([master], [], [], 0.05)[0]:
+        try:
+            os.write(1, os.read(master, 65536))
+        except OSError:
+            pass
+    if not typed and found():
+        os.write(master, b"\x03")
+        typed = True
+    done, status = os.waitpid(child, os.WNOHANG)
+    if done:
+        break
+    if time.monotonic() > deadline:
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+        sys.exit("terminal driver: timed out")
+if not typed:
+    sys.exit("terminal driver: ended before Ctrl-C")
+sys.exit(os.waitstatus_to_exitcode(status) % 256)
+PY
+
+restart_port=10480
+restart_driver=()
+restart_suffix=""
+restart_path=""
+_wait_for_line_containing() {
+  local path="$1" expected="$2" deadline=$((SECONDS + WAIT_DEADLINE_SECONDS))
+  until grep -Fq -- "$expected" "$path" 2>/dev/null; do
+    ((SECONDS < deadline)) || return 1
+    sleep 0.05
+  done
+}
+
+# _start_sessions SESSIONS [NAME=VALUE...] - run ettun in the background.
+_start_sessions() {
+  restart_port=$((restart_port + 1))
+  restart_route=("$restart_port" service.internal 443)
+  _launch_sessions "$@"
+}
+
+# _launch_sessions SESSIONS [NAME=VALUE...] - the same for restart_route.
+_launch_sessions() {
+  local sessions="$1"
+  shift
+  restart_dir="$tmp/restart-$restart_port$restart_suffix"
+  restart_record="$restart_dir/status/restarts"
+  restart_claim="$test_home/state/ettun/active.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-$restart_port"
+  mkdir -p "$restart_dir/status" "$restart_dir/tmp"
+  # ettun refuses a record that others could replace, whatever the umask.
+  chmod 0700 "$restart_dir/status"
+  : >"$restart_dir/log"
+  : >"$restart_dir/events"
+  env PATH="${restart_path:+$restart_path:}$bin:$test_system_path" HOME="$test_home" \
+    XDG_STATE_HOME="$test_home/state" TMPDIR="$restart_dir/tmp" \
+    ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    ETTUN_TEST_SESSIONS="$sessions" ETTUN_TEST_LOG="$restart_dir/log" \
+    ETTUN_TEST_COUNT="$restart_dir/count" ETTUN_TEST_CLAIM="$restart_claim" \
+    ETTUN_TEST_PYTHON="$test_python" ETTUN_TEST_EVENTS="$restart_dir/events" \
+    ETTUN_TEST_WAIT_SECONDS="$WAIT_DEADLINE_SECONDS" \
+    ETTUN_TEST_RELEASE="$restart_dir/release" \
+    ETTUN_TRANSPORT="$bin/session-transport" \
+    ETTUN_SESSION_RESTART_V1="$restart_record" ETTUN_UNATTENDED=ambient \
+    env "$@" ${restart_driver[@]+"${restart_driver[@]}"} \
+    bash "$SCRIPT" gateway.example "${restart_route[@]}" \
+    </dev/null >"$restart_dir/stdout" 2>"$restart_dir/stderr" &
+  restart_pid=$!
+}
+
+# Wait until the log holds COUNT invocations.
+_wait_for_sessions() {
+  local deadline=$((SECONDS + WAIT_DEADLINE_SECONDS))
+  until (($(wc -l <"$restart_dir/log") >= $1)); do
+    ((SECONDS < deadline)) || return 1
+    sleep 0.05
+  done
+}
+
+_finish_sessions() {
+  restart_exit=0
+  _wait_for_processes_stopped "$restart_pid" ||
+    kill -KILL "$restart_pid" 2>/dev/null || true
+  _reap "$restart_pid" "$1" "$restart_dir/stderr" || restart_exit=$?
+}
+
+_session_words() {
+  awk '{ printf "%s%s", sep, $1; sep = " " }' "$restart_dir/log"
+}
+
+# An ET server reboots: the ready session ends with status 0, the server stays
+# away for two attempts, and then answers again.
+_start_sessions "end fail fail hold"
+if _wait_for_line_containing "$restart_record" $'restarting\t1'; then
+  _pass "server reboot: records the restart while it waits"
+else
+  _fail "server reboot: records the restart while it waits"
+fi
+if _wait_for_sessions 4; then
+  _pass "server reboot: keeps trying until the server is back"
+else
+  _fail "server reboot: keeps trying until the server is back"
+fi
+_assert_eq "server reboot: runs each session once" \
+  "end fail fail hold" "$(_session_words)"
+if kill -0 "$restart_pid" 2>/dev/null; then
+  _pass "server reboot: stays the same process"
+else
+  _fail "server reboot: stays the same process"
+fi
+restart_deadline=$((SECONDS + WAIT_DEADLINE_SECONDS))
+while [[ -e $restart_record ]] && ((SECONDS < restart_deadline)); do
+  sleep 0.05
+done
+if [[ ! -e $restart_record ]]; then
+  _pass "server reboot: clears the record once the tunnel is ready"
+else
+  _fail "server reboot: clears the record once the tunnel is ready"
+fi
+_assert_eq "server reboot: only restarts are unattended" \
+  "unattended= unattended=1 unattended=1 unattended=1" \
+  "$(awk '{ printf "%s%s", sep, $2; sep = " " }' "$restart_dir/log")"
+_assert_eq "server reboot: keeps its own setting from the transport" \
+  4 "$(grep -c ' restart= ' "$restart_dir/log")"
+_assert_eq "server reboot: uses new remote ports each time" \
+  4 "$(awk '{ print $4 }' "$restart_dir/log" | sort -u | wc -l | tr -d ' ')"
+_assert_contains "server reboot: says why and when" \
+  "the session on gateway.example ended; restarting in 1s (restart 1)" \
+  "$(cat "$restart_dir/stderr")"
+restart_claimed=no
+[[ ! -s $restart_claim ]] || restart_claimed=yes
+kill -TERM "$restart_pid"
+_finish_sessions "server reboot"
+_assert_exit "server reboot: still stops on request" 143 "$restart_exit"
+if [[ $restart_claimed == yes && ! -e $restart_claim ]]; then
+  _pass "server reboot: releases its ownership record"
+else
+  _fail "server reboot: releases its ownership record"
+fi
+
+# Stop while waiting.
+_start_sessions "end fail"
+_wait_for_line_containing "$restart_record" $'restarting\t3' ||
+  _fail "stop while waiting: reaches a longer wait"
+restart_start=$(_now)
+kill -TERM "$restart_pid"
+_finish_sessions "stop while waiting"
+_assert_exit "stop while waiting: keeps the signal status" 143 "$restart_exit"
+restart_seconds=$(awk -v start="$restart_start" -v end="$(_now)" \
+  'BEGIN { printf "%.2f", end - start }')
+if _seconds_below "$restart_seconds" "$((2 * ETTUN_TEST_TIME_SCALE))"; then
+  _pass "stop while waiting: ends at once"
+else
+  _fail "stop while waiting: ends at once (took ${restart_seconds}s)"
+fi
+if [[ ! -e $restart_record ]] &&
+  ! compgen -G "$restart_dir/tmp/ettun.*" >/dev/null; then
+  _pass "stop while waiting: leaves no state"
+else
+  _fail "stop while waiting: leaves no state"
+fi
+
+# Nothing restarts before a first session was ready.
+_start_sessions "fail"
+_finish_sessions "first failure"
+_assert_exit "first failure: ends as before" 1 "$restart_exit"
+_assert_eq "first failure: is not retried" fail "$(_session_words)"
+
+# A refused launch cannot succeed later.
+_start_sessions "end refuse"
+_finish_sessions "refused restart"
+_assert_exit "refused restart: ends with the gate's status" 78 "$restart_exit"
+_assert_eq "refused restart: is not retried" "end refuse" "$(_session_words)"
+
+# Another launch took the tunnel over.
+_start_sessions "replaced"
+_finish_sessions "replaced tunnel"
+_assert_exit "replaced tunnel: ends" 0 "$restart_exit"
+_assert_eq "replaced tunnel: does not take it back" replaced "$(_session_words)"
+_assert_contains "replaced tunnel: says so" "another launch took over" \
+  "$(cat "$restart_dir/stderr")"
+_assert_file_content "replaced tunnel: keeps the other launch's record" \
+  "another-launch" "$restart_claim"
+
+# The same, by a real launch that starts during the wait and knows nothing of
+# restarts. Its own transport is still connecting when the wait ends.
+_start_sessions "end fail"
+# A wait of eight seconds leaves the other launch time to start.
+_wait_for_line_containing "$restart_record" $'restarting\t4' ||
+  _fail "takeover during a wait: reaches the wait"
+restart_waiting_pid=$restart_pid
+restart_waiting_dir=$restart_dir
+restart_waiting_count=$(wc -l <"$restart_dir/log")
+restart_suffix=-other
+_launch_sessions "hang" -u ETTUN_SESSION_RESTART_V1
+restart_suffix=""
+if _wait_for_sessions 1; then
+  _pass "takeover during a wait: the other launch starts"
+else
+  _fail "takeover during a wait: the other launch starts"
+fi
+restart_other_pid=$restart_pid
+restart_other_dir=$restart_dir
+restart_pid=$restart_waiting_pid
+restart_dir=$restart_waiting_dir
+_finish_sessions "takeover during a wait"
+_assert_exit "takeover during a wait: the waiting launch ends" 0 "$restart_exit"
+_assert_eq "takeover during a wait: it starts nothing more" \
+  "$restart_waiting_count" "$(wc -l <"$restart_dir/log")"
+_assert_contains "takeover during a wait: it says why" \
+  "another launch took over" "$(cat "$restart_dir/stderr")"
+restart_pid=$restart_other_pid
+restart_dir=$restart_other_dir
+if kill -0 "$restart_pid" 2>/dev/null && [[ -s $restart_claim ]]; then
+  _pass "takeover during a wait: the other launch keeps the tunnel"
+else
+  _fail "takeover during a wait: the other launch keeps the tunnel"
+fi
+kill -TERM "$restart_pid"
+_finish_sessions "takeover during a wait, other launch"
+
+# A cleaner of old temporary files runs during a long session.
+for restart_case in unmarked wiped; do
+  _start_sessions "$restart_case hold"
+  if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+    _pass "cleaned temporary files ($restart_case): still restarts"
+  else
+    _fail "cleaned temporary files ($restart_case): still restarts"
+  fi
+  kill -TERM "$restart_pid"
+  _finish_sessions "cleaned temporary files ($restart_case)"
+  _assert_exit "cleaned temporary files ($restart_case): stops on request" \
+    143 "$restart_exit"
+done
+
+_start_sessions "gone"
+_wait_for_line_containing "$restart_dir/events" "gone ready" ||
+  _fail "cleaned temporary files (stop): becomes ready"
+restart_start=$(_now)
+kill -TERM "$restart_pid"
+_finish_sessions "cleaned temporary files (stop)"
+_assert_exit "cleaned temporary files (stop): keeps the signal status" \
+  143 "$restart_exit"
+restart_seconds=$(awk -v start="$restart_start" -v end="$(_now)" \
+  'BEGIN { printf "%.2f", end - start }')
+if _seconds_below "$restart_seconds" "$((4 * ETTUN_TEST_TIME_SCALE))"; then
+  _pass "cleaned temporary files (stop): ends at once"
+else
+  _fail "cleaned temporary files (stop): ends at once (took ${restart_seconds}s)"
+fi
+
+# A restart that hangs is ended and tried again; a first start is not.
+_start_sessions "end detached hold" ETTUN_INTERNAL_RESTART_ATTACH_SECONDS=1
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "hung restart: is ended and tried again"
+else
+  _fail "hung restart: is ended and tried again"
+fi
+_assert_contains "hung restart: says so" "was not ready after 1s" \
+  "$(cat "$restart_dir/stderr")"
+kill -TERM "$restart_pid"
+_finish_sessions "hung restart"
+
+# Stop while a restart is still connecting.
+_start_sessions "end hang"
+_wait_for_sessions 2 || _fail "stop while connecting: starts the restart"
+kill -TERM "$restart_pid"
+_finish_sessions "stop while connecting"
+_assert_exit "stop while connecting: keeps the signal status" 143 "$restart_exit"
+if [[ ! -e $restart_record && ! -e $restart_claim ]]; then
+  _pass "stop while connecting: leaves no record"
+else
+  _fail "stop while connecting: leaves no record"
+fi
+
+# A reverse route has no local port to check, and goes through connect-v2. An
+# adapter that ettun may not invoke twice for one session still gets the next.
+restart_port=$((restart_port + 1))
+restart_route=(--reverse "$restart_port" service.internal 443)
+_launch_sessions "end hold" ETTUN_TRANSPORT_SINGLE_INVOCATION_V1=1
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "reverse route: restarts a single-invocation adapter"
+else
+  _fail "reverse route: restarts a single-invocation adapter"
+fi
+kill -TERM "$restart_pid"
+_finish_sessions "reverse route"
+_assert_exit "reverse route: stops on request" 143 "$restart_exit"
+
+# The local port is taken while the tunnel is away. Only a real bind probe can
+# see that. Without perl, answer ettun's probe with the same bind in Python: the
+# fixture's own perl stub comes first and would hide ettun's fallback.
+restart_path=$perl_bin
+if [[ -z $real_perl ]]; then
+  restart_path="$tmp/restart-probe"
+  mkdir -p "$restart_path"
+  restart_probe="$tmp/restart-probe.py"
+  cat >"$restart_probe" <<'PY'
+import socket
+import sys
+
+probe = socket.socket()
+probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    probe.bind(("127.0.0.1", int(sys.argv[-1])))
+    probe.listen(1)
+except OSError:
+    sys.exit(3)
+PY
+  printf -v restart_probe_q '%q' "$restart_probe"
+  _write_stub "$restart_path/perl" \
+    "exec \"\$ETTUN_TEST_PYTHON\" $restart_probe_q \"\$@\""
+fi
+_start_sessions "busy hold"
+restart_path=""
+if _wait_for_line_containing "$restart_dir/stderr" \
+  "localhost:$restart_port is in use; restarting"; then
+  _pass "busy local port: names it"
+else
+  _fail "busy local port: names it"
+fi
+_assert_eq "busy local port: starts nothing meanwhile" busy "$(_session_words)"
+: >"$restart_dir/release"
+if _wait_for_sessions 2; then
+  _pass "busy local port: goes on once it is free"
+else
+  _fail "busy local port: goes on once it is free"
+fi
+kill -TERM "$restart_pid"
+_finish_sessions "busy local port"
+_assert_exit "busy local port: still stops on request" 143 "$restart_exit"
+
+# On a terminal, as in a real pane.
+restart_dir="$tmp/restart-$((restart_port + 1))"
+restart_driver=("$test_python" "$terminal_driver" "$restart_dir/events"
+  "hold ready")
+_start_sessions "end hold"
+_finish_sessions "terminal restart"
+_assert_exit "terminal: Ctrl-C stops a restarted session" 130 "$restart_exit"
+_assert_eq "terminal: every session gets the foreground" \
+  "end foreground,hold foreground,hold ready," \
+  "$(tr '\n' , <"$restart_dir/events")"
+restart_dir="$tmp/restart-$((restart_port + 1))"
+restart_driver=("$test_python" "$terminal_driver" "$restart_dir/events"
+  "hold ready")
+_start_sessions "end hang hold" ETTUN_INTERNAL_RESTART_ATTACH_SECONDS=1
+_finish_sessions "terminal hung restart"
+_assert_exit "terminal: a hung restart is ended and tried again" \
+  130 "$restart_exit"
+restart_dir="$tmp/restart-$((restart_port + 1))"
+restart_driver=("$test_python" "$terminal_driver"
+  "$restart_dir/status/restarts" $'restarting\t2')
+_start_sessions "end fail"
+_finish_sessions "terminal wait"
+_assert_exit "terminal: Ctrl-C ends the wait" 130 "$restart_exit"
+restart_driver=()
+
+# Off unless asked for.
+_start_sessions "end" -u ETTUN_SESSION_RESTART_V1
+_finish_sessions "restart off"
+_assert_exit "restart off: ends with the transport's status" 0 "$restart_exit"
+_assert_eq "restart off: runs one session" end "$(_session_words)"
+mkdir "$tmp/shared-dir"
+chmod 0777 "$tmp/shared-dir"
+for restart_case in relative/path "$tmp/missing-dir/record" "$tmp" \
+  "$tmp/shared-dir/record"; do
+  _start_sessions "end" ETTUN_SESSION_RESTART_V1="$restart_case"
+  _finish_sessions "bad restart record"
+  _assert_exit "bad restart record: rejects ${restart_case#"$tmp"}" \
+    2 "$restart_exit"
+done
+
+# The real waits take minutes, so run ettun's own function with a counting nap.
+restart_unit="$tmp/restart-unit.bash"
+{
+  grep -E '^RESTART_(MAX_DELAY|STABLE_SECONDS)=' "$SCRIPT"
+  sed -n '/^wait_to_restart() {$/,/^}$/p' "$SCRIPT"
+} >"$restart_unit"
+_assert_eq "restart delay: doubles up to its maximum" "1 2 4 8 16 30 30 " "$(
+  # shellcheck disable=SC2034,SC2317,SC2329 # used by the function under test
+  {
+    restart_count=0
+    restart_delay=0
+    restart_record="$tmp/unit-record"
+    exit_if_replaced() { :; }
+    nap() { [[ $1 != 1 ]] || naps=$((naps + 1)); }
+  }
+  # shellcheck source=/dev/null
+  . "$restart_unit"
+  for _ in 1 2 3 4 5 6 7; do
+    naps=0
+    wait_to_restart "the session ended" 2>/dev/null
+    printf '%s ' "$naps"
+  done
+)"
+
+echo ""
+
+_assert_no_leaked_workers
+_test_summary

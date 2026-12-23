@@ -30,6 +30,13 @@ load measurements.
   graceful stop run in both nap modes, the latter with the exec recorder;
   the gate Ctrl-Z cases force the `sleep` fallback, since only an external
   sleep can be stopped there.
+- `ettun-restart-test` covers session restarts with a scripted transport that
+  completes the real control handshake: a server that goes away and returns,
+  the status record, the wait and a stop during it, refusals, a tunnel taken
+  over by another launch before or during a wait, runtime files removed during
+  a long session, a restart that hangs, a reverse route, a busy local port, and
+  Ctrl-C and foreground ownership on a pseudo-terminal. A unit check runs
+  ettun's own wait function to read the delays.
 - `ettun-default-test` characterizes the ET argv contract, generated bootstrap
   (including how each installed shell family parses the typed command inside
   and outside tmux) and remote supervisor, private remote state, authenticated

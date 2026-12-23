@@ -189,12 +189,56 @@ copy of the same tunnel that did not stop is one possible cause.
 | `ETTUN_CLIENT_ID` | Stable 32-character lowercase hexadecimal client identity. Normally generated automatically. |
 | `ETTUN_REMOTE_PORT_SLOT_V1` | For orchestrators such as [fwdports](https://github.com/cgraf78/fwdports). Provider-assigned integer from 0 through 818 that selects one disjoint generated-port palette. |
 | `ETTUN_TRANSPORT_SINGLE_INVOCATION_V1` | For orchestrators such as [fwdports](https://github.com/cgraf78/fwdports). Prevalidated provider assertion that the selected adapter must not be reinvoked. The only accepted value is `1`. |
+| `ETTUN_SESSION_RESTART_V1` | For orchestrators such as [fwdports](https://github.com/cgraf78/fwdports). Absolute path of a status record in a private directory. Setting it turns on [session restarts](#session-restarts). |
 
 Without `ETTUN_CLIENT_ID`, ettun creates a private identity at
 `${XDG_STATE_HOME:-$HOME/.local/state}/ettun/client-id`. The identity is not an
 authentication secret. It gives one client a stable remote ownership key so a
 later invocation can reclaim that client's interrupted relay for the same local
 port without interfering with another client.
+
+### Session restarts
+
+An ET client reconnects after a network change or a sleep, but not after the ET
+server restarts: the new server no longer knows the session, and the client
+exits, usually with status 0. By default ettun then ends too.
+
+With `ETTUN_SESSION_RESTART_V1` set, ettun starts a new session instead, with
+the same local port and the next of its five sets of remote ports. It does so
+only after a first session was ready, so a wrong host or a failed first login
+still ends ettun at once. It waits 1 second before the first restart and
+doubles the wait up to 30 seconds, plus up to a second of jitter. A session
+that ran for a minute, including its login, resets the wait. A restart that is
+not ready after about two minutes is ended and tried again. ettun keeps trying until
+one of these ends it:
+
+- a stop request, such as Ctrl-C or TERM, which also ends a wait at once
+- transport status 78, which means that a launch gate refused
+- another launch of the same tunnel by the same client, which ettun notices
+  before and after each wait
+
+To notice that, every launch writes a random value to
+`${XDG_STATE_HOME:-$HOME/.local/state}/ettun/active.TUNNEL`, and removes it at
+the end. Two launches that share `ETTUN_CLIENT_ID` but not that directory
+cannot see each other, and would keep replacing each other's sessions.
+
+The variable names a status record. Its directory must belong to the user and
+be writable by nobody else, and no other launch may use the same path. While
+ettun waits or reconnects, the record holds one line, `restarting<TAB>N`, where
+N counts the waits of this launch. ettun removes the record when the tunnel is
+ready again and when it exits.
+
+Nobody may be there to answer a prompt, so every restart runs the transport
+with `ETTUN_UNATTENDED=1`. The transport must then fail instead of asking for a
+password, a passphrase or a security key touch. ettun does not add SSH options
+to stock ET for this: whoever turns restarts on must provide an `ssh` or an
+adapter that respects the variable. That includes an adapter that declares
+`single-invocation-v1`: each new session invokes it again. ettun removes both
+variables from the first session's environment, and an inherited
+`ETTUN_UNATTENDED` has no effect.
+
+`ettun --help` prints `Provider contract: session-restart-v1` when this is
+supported.
 
 ### Transport adapter contract
 
