@@ -172,13 +172,17 @@ that could not restore the forwards (7.0 ignores it). The test suite checks
 this argv against a stub ET. ettun itself has also been run end to end, outside
 the suite, on loopback with ET 7.0.0 and 7.1.1 clients and servers. A 7.1
 client also forwards the remote shell's terminal output, with CRLF line
-endings, which ettun reads for the collision marker, so ettun's output then
-also shows the typed bootstrap line and the remote prompt; a 7.0 client
-forwards none of it.
+endings, so ettun's output then also shows the typed bootstrap line and the
+remote prompt; a 7.0 client forwards none of it.
 
-ET exits 0 when the remote command ends, whatever its status. If that happens
-before the tunnel is ready, ettun says so and exits with status 69. An earlier
-copy of the same tunnel that did not stop is one possible cause.
+ET exits 0 when the remote command ends, whatever its status, so ettun cannot
+tell from that why a tunnel did not start. The remote supervisor therefore also
+reports its reason to ettun over the private control forward, which works with
+every client. ettun retries with other ports when a port was busy, and otherwise
+names the reason and exits with the supervisor's status. If no reason arrived,
+ettun says so and exits with status 69. With an ET 7.0 client that happens when
+another program holds the control port, or when the server lacks a tool that the
+bootstrap needs: `base64`, `gzip`, a SHA-256 tool, or `socat` or `ncat`.
 
 ## Configuration
 
@@ -204,9 +208,11 @@ server restarts: the new server no longer knows the session, and the client
 exits, usually with status 0. By default ettun then ends too.
 
 With `ETTUN_SESSION_RESTART_V1` set, ettun starts a new session instead, with
-the same local port and the next of its five sets of remote ports. It does so
-only after a first session was ready, so a wrong host or a failed first login
-still ends ettun at once. It waits 1 second before the first restart and
+the same local port and the next of its five sets of remote ports. It also does
+so when the first session logged in but ended before the tunnel was ready. A
+wrong host or a failed first login still ends ettun at once, and so does a
+server that reports a missing tool. Before a first session was ready, ettun also
+gives up after five sessions in which the server did not answer at all. It waits 1 second before the first restart and
 doubles the wait up to 30 seconds, plus up to a second of jitter. A session
 that ran for a minute, including its login, resets the wait. A restart that is
 not ready after about two minutes is ended and tried again. ettun keeps trying until
@@ -290,8 +296,9 @@ adapter's status. Stock ET 7.0 does not exit when a forward fails (ET 7.1 does
 when ssh_config sets `ExitOnForwardFailure yes`): it binds every address
 `localhost` resolves to (normally both families) and keeps whichever succeeds,
 so ettun connects to its control forward on `127.0.0.1` and then `::1`.
-An adapter that exits 0 before control attachment also ends ettun with status
-69, because no tunnel was ever ready.
+An adapter that exits 0 before control attachment also ends ettun, with the
+status that the remote supervisor reported or else with status 69, because no
+tunnel was ever ready.
 
 A `connect-v2` adapter which cannot safely be invoked again without repeating
 authentication or rebuilding private session state should also print
@@ -324,14 +331,15 @@ Standalone launches seed generated ports from the operating system random
 source. A provider managing concurrent legs can assign each one a distinct
 `ETTUN_REMOTE_PORT_SLOT_V1`; the 819 version-one slots partition all generated
 data, control, stop, reverse-transport, and local-control candidates across the
-five attempts. The value is consumed by the engine and is not inherited by a
-transport adapter. Collisions with unrelated processes remain authenticated and
-fail or retry under the same adapter policy. Among the local-control candidates
-ettun prefers the parity that Linux leaves to bind(0): plain outgoing
-connections get ephemeral ports with the parity of `ip_local_port_range`'s
-start (even by default) while any remain, so an unrelated health check or
-similar connection practically never holds a preferred candidate by the time
-the transport binds it.
+five attempts. A slot's odd ports come first, because plain outgoing connections
+on a Linux server normally use even ones (see below). The value is consumed by
+the engine and is not inherited by a transport adapter. Collisions with
+unrelated processes remain authenticated and fail or retry under the same
+adapter policy. Among the local-control candidates ettun prefers the parity that
+Linux leaves to bind(0): plain outgoing connections get ephemeral ports with the
+parity of `ip_local_port_range`'s start (even by default) while any remain, so
+an unrelated health check or similar connection practically never holds a
+preferred candidate by the time the transport binds it.
 
 On a host without `ss`, each `lsof` run can take a second or more, so a
 start that forwards a local port lists every TCP socket with `lsof` once, at
@@ -354,16 +362,15 @@ The supervisor records private state beneath
 `${XDG_CACHE_HOME:-$HOME/.cache}/ettun`, serializes replacement with `flock`,
 and removes only state whose token and process ownership match. A supervisor
 that accepted its stop request but still runs after five seconds is replaced
-together with its relays. Random relay
-bind collisions retry with a fresh token and port set, up to five attempts,
-except for an adapter declaring `single-invocation-v1` as described above, and
-except with an ET 7.0 client (stock or through an ET-backed adapter), which
-never shows ettun the remote marker: ettun then says that the session ended
-before the tunnel was ready and exits with status 69. A generated local control port taken between ettun's probe and the
-transport's bind follows the same policy, staying within any provider-assigned
-slot. A collision on the requested fixed reverse port fails immediately and
-actionably, as does losing the requested fixed local port, which is named in
-the error.
+together with its relays. Random relay bind collisions retry with a fresh token
+and port set, up to five attempts, except for an adapter declaring
+`single-invocation-v1` as described above. The supervisor prints its collision
+marker and also hands it to the next connection on the control port, because an
+ET 7.0 client shows no remote output. A generated local control port taken
+between ettun's probe and the transport's bind follows the same policy, staying
+within any provider-assigned slot. A collision on the requested fixed reverse
+port fails immediately and actionably, as does losing the requested fixed local
+port, which is named in the error.
 
 The full supervisor is never placed directly in ET's command argument. A small
 bootstrap listener accepts a size-bounded payload over the private control

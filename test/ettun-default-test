@@ -498,13 +498,13 @@ PY
   _assert_file_content "$label: socket-table owner rejected before transport" \
     "" "$log"
 
-  # ettun prefers one parity for control ports (see preferred_parity), and
-  # for a slot of that parity the first preferred candidate is palette four.
+  # ettun prefers one parity for control ports (see preferred_parity). A slot
+  # of that parity has it in its even palettes (see first_local_palette).
   # Use slots no other case touches, because the TIME-WAIT outlives this
   # suite's run; each mode and each repeated run within a minute walks on.
   probe_slot=''
   while ((probe_slot_cursor < 800)); do
-    first_control=$((49152 + 4 * 819 + probe_slot_cursor))
+    first_control=$((49152 + first_local_palette * 819 + probe_slot_cursor))
     make_status=0
     time_wait_port=$(_make_time_wait client "$first_control") ||
       make_status=$?
@@ -945,11 +945,9 @@ _snapshot_cases() {
   fi
 
   # A socket the table lists on the first control candidate moves the choice
-  # on, on the snapshot path without a second lsof. For a slot of the
-  # preferred parity the first candidate is palette four (see the bind-probe
-  # slot case).
+  # on, on the snapshot path without a second lsof.
   slot=$((650 + preferred_parity))
-  first=$((49152 + 4 * 819 + slot))
+  first=$((49152 + first_local_palette * 819 + slot))
   printf '%s\n' "$first" >"$snapshot_owner"
   for switch in on off; do
     free_port=$(_free_port)
@@ -973,12 +971,12 @@ _snapshot_cases() {
 
   # When attempt 0's relay port is the requested local port, attempt 0 is
   # skipped before it chooses a control port; attempt 1 makes the first
-  # choice and still reads the snapshot. Its candidates start after its own
-  # remote tuple (palettes four to seven), at palette eight.
+  # choice and still reads the snapshot. Its candidates start at palette four,
+  # and its remote tuple starts at palette eight or nine, whichever is odd.
   slot=$((660 + preferred_parity))
-  skip_local=$((49152 + slot))
-  skip_relay=$((49152 + 4 * 819 + slot))
-  first=$((49152 + 8 * 819 + slot))
+  skip_local=$((49152 + (1 - preferred_parity) * 819 + slot))
+  skip_relay=$((skip_local + 8 * 819))
+  first=$((49152 + 4 * 819 + slot))
   if _local_port_available "$skip_local"; then
     printf '%s\n' "$first" >"$snapshot_owner"
     ETTUN_REMOTE_PORT_SLOT_V1=$slot ETTUN_TEST_LSOF_OWNER_FILE="$snapshot_owner" \
@@ -1688,56 +1686,57 @@ unset ETTUN_REMOTE_PORT_SLOT_V1
 slot_zero_commands=$(<"$log")
 _assert_exit "remote port slot v1: first coordinated route succeeds" "$UNATTACHED_EXIT" "$run_exit"
 _assert_contains "remote port slot v1: first palette owns the relay port" \
-  $'<--tunnel>\n<10455:49152,' "$slot_zero_commands"
+  $'<--tunnel>\n<10455:49971,' "$slot_zero_commands"
 _assert_contains "remote port slot v1: first palette owns the control port" \
-  ':49971>' "$slot_zero_commands"
-# The local control port is the slot's first palette value of the preferred
-# parity outside the remote tuple (palette 5 when odd, palette 4 when even).
-slot_zero_control=53247
-slot_retry_control=56523
-slot_target_control=53247
+  ':51609>' "$slot_zero_commands"
+# The remote tuple takes the slot's first odd values. The local control port is
+# the first other value of the preferred parity, or the next when that is taken.
+slot_zero_control=56523
+slot_target_control=58161
+slot_retry_control=53247
 if ((preferred_parity == 0)); then
-  slot_zero_control=52428
-  slot_retry_control=55704
-  slot_target_control=54066
+  slot_zero_control=49152
+  slot_target_control=50790
+  slot_retry_control=52428
 fi
 _assert_contains "remote port slot v1: local control avoids the remote tuple" \
-  "<10455:49152,$slot_zero_control:49971>" "$slot_zero_commands"
+  "<10455:49971,$slot_zero_control:51609>" "$slot_zero_commands"
 _assert_contains "remote port slot v1: first palette owns the reverse port" \
-  $'<--reversetunnel>\n<127.0.0.1:51609:127.0.0.1:22>' "$slot_zero_commands"
+  $'<--reversetunnel>\n<127.0.0.1:54885:127.0.0.1:22>' "$slot_zero_commands"
 
 ETTUN_REMOTE_PORT_SLOT_V1=0 _run_ettun gateway.example \
-  --reverse 22025 127.0.0.1 52428
+  --reverse 22025 127.0.0.1 "$slot_zero_control"
 unset ETTUN_REMOTE_PORT_SLOT_V1
 slot_target_commands=$(<"$log")
 _assert_exit "remote port slot v1: delayed reverse target succeeds" "$UNATTACHED_EXIT" \
   "$run_exit"
 _assert_contains \
   "remote port slot v1: local control avoids the reverse target port" \
-  "$(printf '<--tunnel>\n<%s:49971>' "$slot_target_control")" "$slot_target_commands"
+  "$(printf '<--tunnel>\n<%s:51609>' "$slot_target_control")" "$slot_target_commands"
 _assert_contains "remote port slot v1: delayed reverse target remains explicit" \
-  $'<--reversetunnel>\n<127.0.0.1:51609:127.0.0.1:52428>' "$slot_target_commands"
+  $'<--reversetunnel>\n<127.0.0.1:54885:127.0.0.1:'"$slot_zero_control>" \
+  "$slot_target_commands"
 
 ETTUN_REMOTE_PORT_SLOT_V1=0 _run_ettun gateway.example \
-  --local 49152 service.internal 443
+  --local 49971 service.internal 443
 unset ETTUN_REMOTE_PORT_SLOT_V1
 slot_local_commands=$(<"$log")
 _assert_exit "remote port slot v1: colliding local endpoint succeeds" "$UNATTACHED_EXIT" \
   "$run_exit"
 _assert_contains \
   "remote port slot v1: generated tuple avoids the local endpoint" \
-  "$(printf '<--tunnel>\n<49152:52428,%s:53247>' "$slot_retry_control")" \
+  "$(printf '<--tunnel>\n<49971:56523,%s:58161>' "$slot_retry_control")" \
   "$slot_local_commands"
 
 ETTUN_REMOTE_PORT_SLOT_V1=0 _run_ettun gateway.example \
-  --local 10456 127.0.0.1 49971
+  --local 10456 127.0.0.1 51609
 unset ETTUN_REMOTE_PORT_SLOT_V1
 slot_destination_commands=$(<"$log")
 _assert_exit "remote port slot v1: colliding destination endpoint succeeds" "$UNATTACHED_EXIT" \
   "$run_exit"
 _assert_contains \
   "remote port slot v1: generated tuple avoids the destination endpoint" \
-  "$(printf '<--tunnel>\n<10456:52428,%s:53247>' "$slot_retry_control")" \
+  "$(printf '<--tunnel>\n<10456:56523,%s:58161>' "$slot_retry_control")" \
   "$slot_destination_commands"
 
 ETTUN_REMOTE_PORT_SLOT_V1=1 _run_ettun gateway.example 10456 service.internal 443
@@ -1747,7 +1746,7 @@ _assert_exit "remote port slot v1: second coordinated route succeeds" "$UNATTACH
 _assert_contains "remote port slot v1: adjacent palettes do not overlap" \
   $'<--tunnel>\n<10456:49153,' "$slot_one_commands"
 _assert_contains "remote port slot v1: second palette owns its control port" \
-  ':49972>' "$slot_one_commands"
+  ':50791>' "$slot_one_commands"
 
 ETTUN_REMOTE_PORT_SLOT_V1=819 _run_ettun gateway.example \
   10457 service.internal 443
@@ -1892,6 +1891,8 @@ _write_stub "$remote_bin/ncat" \
   'mode=connect' \
   'previous=' \
   'handler=' \
+  '# The report of a failure: nobody connects here.' \
+  '[[ "$*" != *"--listen --send-only"* ]] || exit 0' \
   'for arg in "$@"; do' \
   '  [[ "$previous" == --exec ]] && handler=$arg' \
   '  [[ "$arg" == --listen ]] && mode=control' \
@@ -1907,6 +1908,8 @@ _write_stub "$remote_bin/socat" \
   'handler=' \
   'peer=' \
   'receive=0' \
+  '# The report of a failure: nobody connects here.' \
+  '[[ "$*" != "-u - "* ]] || exit 0' \
   'for arg in "$@"; do' \
   '  case "$arg" in' \
   '    TCP-LISTEN:*) listen_port=${arg#TCP-LISTEN:}; listen_port=${listen_port%%,*} ;;' \
@@ -2792,16 +2795,21 @@ _write_stub "$poll_bin/sleep" \
   'fi' \
   'printf "ok %s\n" "$1" >>"$ETTUN_TEST_SLEEP_LOG"'
 _write_stub "$poll_bin/flock" 'exit "${ETTUN_TEST_FLOCK_EXIT:-0}"'
-# The replacement's stop request to a prior owner goes nowhere.
-_write_stub "$poll_bin/socat" 'exit 1'
+# The replacement's stop request to a prior owner goes nowhere. The report of a
+# failure comes after the bounded waits, so its own sleeps do not count.
+_write_stub "$poll_bin/socat" \
+  '[[ "$*" != "-u - "* ]] || printf "report\n" >>"$ETTUN_TEST_SLEEP_LOG"' \
+  'exit 1'
 _capture_default_launch 10462
 poll_command=$decoded_remote_command
 poll_token=$(sed -n 's/^ettun_token=//p' <<<"$poll_command")
 poll_state="$poll_cache/ettun/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-10462"
 
-# Print "SECONDS POLLS" for the logged sleeps after the capability probe.
+# Print "SECONDS POLLS" for the logged sleeps between the capability probe and
+# the report.
 _poll_sleep_total() {
-  awk 'NR > 1 && $1 == "ok" { total += $2; polls++ }
+  awk '$1 == "report" { exit }
+    NR > 1 && $1 == "ok" { total += $2; polls++ }
     END { printf "%g %d\n", total, polls }' "$poll_sleep_log"
 }
 
@@ -2828,12 +2836,14 @@ for poll_mode in fractional integer-only; do
   _assert_exit "poll bounds ($poll_mode): a held startup lock fails" 73 "$poll_exit"
   _assert_contains "poll bounds ($poll_mode): reports the startup lock" \
     "ETTUN_FATAL:$poll_token:73:startup-lock" "$poll_output"
+  _assert_eq "poll bounds ($poll_mode): reports it over the control port too" \
+    1 "$(grep -c '^report$' "$poll_sleep_log")"
   _assert_eq "poll bounds ($poll_mode): probes sleep once" \
     "$poll_probe" "$(sed -n 1p "$poll_sleep_log")"
   _assert_eq "poll bounds ($poll_mode): startup lock wait keeps 12 s" \
     "12 $((12 * poll_hz))" "$(_poll_sleep_total)"
   _assert_eq "poll bounds ($poll_mode): startup lock polls every ${poll_interval}s" \
-    "ok $poll_interval" "$(sed 1d "$poll_sleep_log" | sort -u)"
+    "ok $poll_interval" "$(sed '1d;/^report$/,$d' "$poll_sleep_log" | sort -u)"
 
   # A prior owner that stays live is waited on for five seconds.
   rm -rf "$poll_cache"
@@ -3535,13 +3545,15 @@ for loopback_relay in "${ettun_relays[@]}"; do
     "after-reset=none" "$loopback_result"
 done
 
-# Mirror the system tools without either relay, then add back only RELAY and
-# the stretched sleep, so the supervisor picks the relay under test.
+# Mirror the system tools without either relay, then add back only RELAY, so
+# the supervisor picks the relay under test. Variant "stretched" also adds the
+# stretched sleep.
 _relay_only_bin() {
-  local relay="$1" dir="$tmp/relay-only-$1" dir_entry source tool
+  local relay="$1" variant="$2" dir="$tmp/relay-only-$1-$2"
+  local dir_entry source tool
   local -a sources=() system_dirs=()
   mkdir -p "$dir"
-  ln -s "$stretch_bin/sleep" "$dir/sleep"
+  [[ $variant != stretched ]] || ln -s "$stretch_bin/sleep" "$dir/sleep"
   for tool in "$relay" flock; do
     ln -s "$(command -v "$tool")" "$dir/$tool"
   done
@@ -3618,9 +3630,106 @@ print(f"{time.monotonic() - start:.2f}")
 PY
 }
 
+# An ET 7.0 client shows none of the remote output, so a supervisor that fails
+# before the client attached also hands its marker to the next connection on the
+# control port. Hold a port as an outgoing connection does, or none for 0, run the
+# real supervisor, and connect as the client would. Print what it said, its status,
+# and whether the control port was free afterwards. Exit 3 when something else
+# on the host held the control port.
+_remote_failure_exchange() {
+  "$test_python" - "$@" <<'PY'
+import os
+import socket
+import subprocess
+import sys
+import time
+
+held, control, command = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+wait = float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20"))
+
+
+def bind(port, reuse):
+    holder = socket.socket()
+    if reuse:
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    holder.bind(("127.0.0.1", port))
+    return holder
+
+
+try:
+    bind(control, False).close()
+    holder = bind(held, False)
+except OSError:
+    sys.exit(3)
+environment = dict(os.environ, PATH=os.environ["ETTUN_TEST_RELAY_PATH"])
+supervisor = subprocess.Popen(["sh", "-c", command], env=environment)
+said = "nothing"
+deadline = time.monotonic() + wait
+while supervisor.poll() is None and time.monotonic() < deadline:
+    try:
+        with socket.create_connection(("127.0.0.1", control), timeout=wait) as client:
+            line = client.makefile("rb").readline().decode().strip()
+            if line:
+                said = line
+    except OSError:
+        pass
+    time.sleep(0.02)
+if supervisor.poll() is None:
+    supervisor.kill()
+    said += " (still running)"
+status = supervisor.wait()
+try:
+    bind(control, True).close()
+    left = "free"
+except OSError:
+    left = "held"
+print(said, status, left)
+PY
+}
+
 if command -v flock >/dev/null 2>&1; then
+  for failure_relay in "${ettun_relays[@]}"; do
+    for failure_case in relay stop flock; do
+      failure_label="remote failure ($failure_relay, $failure_case)"
+      failure_cache="$tmp/failure-cache-$failure_relay-$failure_case"
+      failure_bin=$(_relay_only_bin "$failure_relay" "$failure_case")
+      [[ $failure_case != flock ]] || rm "$failure_bin/flock"
+      mkdir -p "$failure_cache"
+      for _ in 1 2 3 4 5; do
+        _select_local_remote_launch 10463 all
+        failure_command="$remote_command"
+        failure_relay_port=$(sed -n 's/^ettun_relay_port=//p' <<<"$failure_command")
+        failure_stop=$(sed -n 's/^ettun_stop_port=//p' <<<"$failure_command")
+        failure_control=$(sed -n 's/^ettun_control_port=//p' <<<"$failure_command")
+        failure_token=$(sed -n 's/^ettun_token=//p' <<<"$failure_command")
+        failure_expected="ETTUN_COLLISION:$failure_token:$failure_relay_port 75 free"
+        case $failure_case in
+          relay) failure_held=$failure_relay_port ;;
+          stop) failure_held=$failure_stop ;;
+          flock)
+            failure_held=0
+            failure_expected="ETTUN_FATAL:$failure_token:127:missing-flock 127 free"
+            ;;
+        esac
+        failure_status=0
+        failure_result=$(XDG_CACHE_HOME="$failure_cache" HOME="$tmp" \
+          ETTUN_TEST_RELAY_PATH="$failure_bin" _remote_failure_exchange \
+          "$failure_held" "$failure_control" "$failure_command" \
+          2>"$tmp/failure.stderr") || failure_status=$?
+        ((failure_status == 3)) || break
+      done
+      _assert_eq "$failure_label: tells a client that sees no output" \
+        "$failure_expected" "$failure_result"
+      if ! compgen -G "$failure_cache/ettun/*/owner" >/dev/null; then
+        _pass "$failure_label: removes owned state"
+      else
+        _fail "$failure_label: removes owned state"
+      fi
+    done
+  done
+
   for drain_relay in "${ettun_relays[@]}"; do
-    drain_bin=$(_relay_only_bin "$drain_relay")
+    drain_bin=$(_relay_only_bin "$drain_relay" stretched)
     drain_cache="$tmp/drain-cache-$drain_relay"
     drain_state="$drain_cache/ettun/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-10463"
     drain_stretched="$tmp/drain-$drain_relay.stretched"
@@ -3675,7 +3784,7 @@ if command -v flock >/dev/null 2>&1; then
     _kill_stretched_sleeps "$drain_stretched"
   done
 else
-  printf '  SKIP: remote drain checks require local flock\n'
+  printf '  SKIP: remote failure and drain checks require local flock\n'
 fi
 
 echo ""

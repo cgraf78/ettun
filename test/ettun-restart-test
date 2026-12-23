@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ettun-restart-test - automatic restart of a session that was ready and ended.
+# ettun-restart-test - automatic restart of a session that ended.
 
 # shellcheck disable=SC2016,SC2154
 # shellcheck source=ettun-fixture.sh
@@ -17,6 +17,14 @@ echo "=== ettun session restart ==="
 #   wiped    like end, after it removed the whole runtime directory
 #   gone     like wiped, but stays up
 #   hang     never becomes ready
+#   early    exits 0 before it is ready and shows nothing, like an ET 7.0 client
+#   taken    the supervisor finds a remote port busy, and only says so on the
+#            control port, because the client shows no output
+#   stale    the same for a prior copy that did not stop
+#   lacks    the same for a server without flock
+#   dropped  like end, but a relay died and the client shows the marker
+#   claimed  like taken, after another launch claimed the tunnel
+#   late     like end, but a client that shows output prints why it ended
 #   detached like hang, with a child in its own process group
 #   hold     becomes ready and stays up until ettun closes the control stream
 #   fail     cannot reach the server
@@ -41,6 +49,8 @@ if mode == "detached":
     os.waitpid(child, 0)
 if mode == "hang":
     signal.pause()
+if mode == "early":
+    sys.exit(0)
 wait = float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20"))
 control = int(mapping.split(",")[-1].split(":")[0])
 
@@ -60,6 +70,20 @@ listener.listen(1)
 listener.settimeout(wait)
 connection, _ = listener.accept()
 connection.settimeout(wait)
+reports = {
+    "taken": os.environ["ETTUN_RETRY_MARKER"],
+    "stale": f"ETTUN_FATAL:{token}:73:stale-owner",
+    "lacks": f"ETTUN_FATAL:{token}:127:missing-flock",
+}
+if mode == "claimed":
+    with open(os.environ["ETTUN_TEST_CLAIM"], "w") as claim:
+        claim.write("another-launch\n")
+    reports["claimed"] = reports["taken"]
+if mode in reports:
+    connection.sendall(f"{reports[mode]}\n".encode())
+    # The launcher closes the connection once it has read the line.
+    connection.recv(1)
+    sys.exit(0)
 reader = connection.makefile("rb")
 connection.sendall(b"ETTUN_CONTROL\n")
 if reader.readline() != f"{token}\n".encode():
@@ -111,6 +135,10 @@ if mode == "busy":
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+if mode == "dropped":
+    print(os.environ["ETTUN_RETRY_MARKER"])
+if mode == "late":
+    print(f"ETTUN_FATAL:{token}:73:reverse-listener")
 print("Session terminated")
 PY
 printf -v session_helper_q '%q' "$session_helper"
@@ -332,7 +360,157 @@ else
   _fail "stop while waiting: leaves no state"
 fi
 
-# Nothing restarts before a first session was ready.
+# The first session logs in but dies before it is ready. Nobody watches a pane
+# for that, so it is tried again too.
+_start_sessions "early early hold"
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "early end: is tried again until the tunnel is ready"
+else
+  _fail "early end: is tried again until the tunnel is ready"
+fi
+_assert_contains "early end: says that no reason is known" \
+  "the tunnel did not start: gateway.example did not say why; restarting in 1s (restart 1)" \
+  "$(cat "$restart_dir/stderr")"
+_assert_eq "early end: only the first login may prompt" \
+  "unattended= unattended=1 unattended=1" \
+  "$(awk '{ printf "%s%s", sep, $2; sep = " " }' "$restart_dir/log")"
+kill -TERM "$restart_pid"
+_finish_sessions "early end"
+_assert_exit "early end: stops on request" 143 "$restart_exit"
+
+_start_sessions "stale hold"
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "stale owner: is tried again"
+else
+  _fail "stale owner: is tried again"
+fi
+_assert_contains "stale owner: names the reason" \
+  "the tunnel did not start: an earlier copy of this tunnel did not stop on gateway.example; restarting" \
+  "$(cat "$restart_dir/stderr")"
+kill -TERM "$restart_pid"
+_finish_sessions "stale owner"
+
+# A tool that is missing stays missing.
+_start_sessions "lacks"
+_finish_sessions "missing tool"
+_assert_exit "missing tool: ends" 127 "$restart_exit"
+_assert_eq "missing tool: is not retried" lacks "$(_session_words)"
+_assert_contains "missing tool: names it" \
+  "the tunnel did not start: gateway.example has no flock" \
+  "$(cat "$restart_dir/stderr")"
+
+# A busy remote port gets other ports at once, as many times as there are port
+# sets. After that it waits like any other failure.
+_start_sessions "taken taken taken taken taken hold"
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "busy remote ports: goes on after every port set"
+else
+  _fail "busy remote ports: goes on after every port set"
+fi
+_assert_eq "busy remote ports: waits only once" 1 \
+  "$(grep -c 'restarting in' "$restart_dir/stderr")"
+_assert_contains "busy remote ports: says so" \
+  "a port for the tunnel was busy on gateway.example; restarting in 1s" \
+  "$(cat "$restart_dir/stderr")"
+kill -TERM "$restart_pid"
+_finish_sessions "busy remote ports"
+
+# A collision proves that the login worked, so a later failure is not final.
+_start_sessions "taken fail hold"
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "busy remote port, then no server: keeps trying"
+else
+  _fail "busy remote port, then no server: keeps trying"
+fi
+kill -TERM "$restart_pid"
+_finish_sessions "busy remote port, then no server"
+
+# A relay that dies under a ready tunnel leaves the same marker, but nobody may
+# be there any more to answer a prompt.
+_start_sessions "dropped hold"
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "marker after a ready session: restarts"
+else
+  _fail "marker after a ready session: restarts"
+fi
+_assert_eq "marker after a ready session: the restart is unattended" \
+  "unattended= unattended=1" \
+  "$(awk '{ printf "%s%s", sep, $2; sep = " " }' "$restart_dir/log")"
+_assert_contains "marker after a ready session: says why" \
+  "the session on gateway.example ended; restarting in 1s" \
+  "$(cat "$restart_dir/stderr")"
+kill -TERM "$restart_pid"
+_finish_sessions "marker after a ready session"
+
+_start_sessions "claimed hold"
+_finish_sessions "takeover during a collision"
+_assert_exit "takeover during a collision: ends" 0 "$restart_exit"
+_assert_eq "takeover during a collision: starts nothing more" claimed \
+  "$(_session_words)"
+
+# A tool that is missing ends the launch, whatever came before.
+_start_sessions "early lacks hold"
+_finish_sessions "missing tool after a silent session"
+_assert_exit "missing tool after a silent session: ends" 127 "$restart_exit"
+
+# The fifth port set of slot 0 contains the target port, so it is skipped.
+restart_port=$((restart_port + 1))
+restart_route=("$restart_port" service.internal 58980)
+_launch_sessions "taken taken taken taken hold" ETTUN_REMOTE_PORT_SLOT_V1=0
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "skipped port set: does not end the launch"
+else
+  _fail "skipped port set: does not end the launch"
+fi
+kill -TERM "$restart_pid"
+_finish_sessions "skipped port set"
+
+# A server that never answers may lack a tool that the bootstrap needs, so it
+# does not log in for ever.
+_start_sessions "early"
+_finish_sessions "silent server"
+_assert_exit "silent server: ends" 69 "$restart_exit"
+_assert_eq "silent server: tries every port set once" \
+  "early early early early early" "$(_session_words)"
+
+# An adapter that may run only once per session gets the next session instead.
+_start_sessions "taken hold" ETTUN_TRANSPORT_SINGLE_INVOCATION_V1=1
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "busy remote port, single invocation: starts another session"
+else
+  _fail "busy remote port, single invocation: starts another session"
+fi
+_assert_contains "busy remote port, single invocation: says why" \
+  "a port for the tunnel was busy on gateway.example; restarting in 1s" \
+  "$(cat "$restart_dir/stderr")"
+kill -TERM "$restart_pid"
+_finish_sessions "busy remote port, single invocation"
+
+# Without restarts the same reports still count.
+_start_sessions "taken hold" -u ETTUN_SESSION_RESTART_V1
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "restart off: a busy remote port gets another one"
+else
+  _fail "restart off: a busy remote port gets another one"
+fi
+kill -TERM "$restart_pid"
+_finish_sessions "restart off, busy remote port"
+_start_sessions "stale" -u ETTUN_SESSION_RESTART_V1
+_finish_sessions "restart off, stale owner"
+_assert_exit "restart off: a stale owner ends ettun" 73 "$restart_exit"
+_start_sessions "late" -u ETTUN_SESSION_RESTART_V1
+_finish_sessions "restart off, late failure"
+_assert_exit "restart off: a late failure keeps its status" 73 "$restart_exit"
+_assert_not_contains "restart off: a late failure is no failed start" \
+  "did not start" "$(cat "$restart_dir/stderr")"
+_start_sessions "early" -u ETTUN_SESSION_RESTART_V1
+_finish_sessions "restart off, early end"
+_assert_exit "restart off: an early end has its own status" 69 "$restart_exit"
+_assert_contains "restart off: an early end does not guess" \
+  "the session ended before the tunnel was ready, and gateway.example did not say why" \
+  "$(cat "$restart_dir/stderr")"
+
+# A login that fails is not retried: the host may be wrong.
 _start_sessions "fail"
 _finish_sessions "first failure"
 _assert_exit "first failure: ends as before" 1 "$restart_exit"
