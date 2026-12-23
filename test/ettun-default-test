@@ -208,8 +208,11 @@ probe.close()
 }
 
 # Holds a requested port for the losing-transport stub. By default it is bound
-# without SO_REUSEADDR and not listening, so ettun's control helper is refused
-# at once instead of stalling on an accepted connection that never answers.
+# without SO_REUSEADDR and not listening. Linux then refuses ettun's control
+# helper at once; macOS drops the SYN, so the helper's connect stalls until
+# ettun ends it. "full" gives Linux that stall: a listener whose accept queue is
+# already full, so every further SYN is dropped. It confirms the port only once
+# the socket table shows a connect waiting there.
 # "listen" instead uses a SO_REUSEADDR listener, which can still claim a port
 # whose previous listener left TIME-WAIT behind; it closes every connection
 # it accepts so ettun's helper never waits on it.
@@ -241,6 +244,7 @@ if os.path.exists(stop):
 with open(request, encoding="utf-8") as source:
     port = int(source.read())
 holder = socket.socket()
+filler = socket.socket()
 if mode == "listen":
     holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 try:
@@ -253,6 +257,26 @@ except OSError:
 if mode == "listen":
     holder.listen(8)
     holder.settimeout(0.01)
+if mode == "full":
+    # Linux queues exactly one connection for a backlog of 0. If ettun's
+    # helper took that place first, this connect is the dropped one and the
+    # scenario is void, so report a missed precondition.
+    holder.listen(0)
+    filler.settimeout(float(os.environ.get("ETTUN_TEST_TIME_SCALE", "1")))
+    try:
+        filler.connect(("127.0.0.1", port))
+    except OSError:
+        open(ack + ".failed", "wb").close()
+        sys.exit(0)
+    # Fields 3 and 4 are the remote address and the state; 02 is SYN_SENT.
+    waiting = [f"0100007F:{port:04X}", "02"]
+    while time.monotonic() < deadline:
+        with open("/proc/net/tcp", encoding="ascii") as table:
+            if any(line.split()[2:4] == waiting for line in table):
+                break
+        time.sleep(0.01)
+    else:
+        sys.exit(1)
 open(ack, "wb").close()
 # A fresh deadline bounds the hold independently of how long the request took.
 deadline = time.monotonic() + 6 * float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20"))
@@ -696,6 +720,27 @@ if [[ -n "$real_perl" ]]; then
   _bind_probe_cases perl "$perl_bin:$bin:$test_system_path"
 else
   printf '  SKIP: perl bind probe checks require perl\n'
+fi
+
+# A connect that gets no answer holds ettun's control helper for the system
+# connect timeout, over a minute. Once the transport has failed, ettun must end
+# that connect and report the failure. The lost-port cases above stall the same
+# way on macOS. Android hides the socket table that proves the stall.
+if [[ -r /proc/net/tcp ]]; then
+  unanswered_start=$SECONDS
+  _run_losing control full "$bin:$test_system_path"
+  unanswered_elapsed=$((SECONDS - unanswered_start))
+  _assert_file_exists "unanswered control connect: a connect was waiting" \
+    "$occupy_ack"
+  _assert_exit "unanswered control connect: preserves the transport status" 1 \
+    "$run_exit"
+  if ((unanswered_elapsed < WAIT_DEADLINE_SECONDS)); then
+    _pass "unanswered control connect: does not hold up the exit"
+  else
+    _fail "unanswered control connect: does not hold up the exit (took ${unanswered_elapsed}s)"
+  fi
+else
+  printf '  SKIP: unanswered control connect requires /proc/net/tcp\n'
 fi
 
 # Link into DEST every executable that the colon-separated SOURCE_PATH
