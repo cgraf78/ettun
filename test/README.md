@@ -68,9 +68,10 @@ load measurements.
   that host traffic already held a port the scenario needed. The supervisor's
   poll bounds are checked with logging `sleep` stubs that accept or reject
   fractional seconds; a `ps` stub holds it in a listener's wait while a wake
-  arrives; and, with each available real relay, the failure report on the
-  control port while another socket holds the relay port, the control handler's
-  wake and the drain after an attached stream closes are checked end to end.
+  arrives, and another sends a second signal in the middle of its cleanup; and,
+  with each available real relay, the failure report on the control port while
+  another socket holds the relay port, the control handler's wake and the drain
+  after an attached stream closes are checked end to end.
   Loopback targets are pinned to the generated `localhost` relay commands,
   which each available real relay then runs against IPv4-only, IPv6-only,
   dual-stack, and absent services, checking that the service's close reaches

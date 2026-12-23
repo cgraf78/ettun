@@ -3023,6 +3023,51 @@ for abandoned in absent partial; do
   rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
 done
 
+# A closed terminal and a stop can both signal the supervisor. The second signal
+# must not end its cleanup halfway. A ps stub sends it while the first listener
+# is frozen for its kill, which is the only use of `ps -eo`.
+second_signal_bin="$tmp/second-signal-bin"
+second_signal_sent="$tmp/second-signal-sent"
+mkdir -p "$second_signal_bin"
+_write_stub "$second_signal_bin/ps" \
+  "if [[ \$1 == -eo && ! -e '$second_signal_sent' ]]; then" \
+  "  : >'$second_signal_sent'" \
+  '  kill -TERM "$ETTUN_SUPERVISOR_PID"' \
+  'fi' \
+  "exec $real_ps_q \"\$@\""
+rm -f "${remote_data_dir:?}"/* "$second_signal_sent"
+remote_path_prefix="$second_signal_bin" \
+  _start_remote_supervisor "$mixed_remote" "$mixed_control" "$mixed_stop"
+second_signal_pids=("$remote_pid")
+for second_signal_port in "$mixed_relay_port" "$mixed_reverse_port"; do
+  if _wait_for_file "$remote_data_dir/$second_signal_port.child.pid"; then
+    second_signal_pids+=("$(<"$remote_data_dir/$second_signal_port.pid")"
+      "$(<"$remote_data_dir/$second_signal_port.child.pid")")
+  else
+    _fail "second signal: listener $second_signal_port starts"
+  fi
+done
+# The gate appears once every signal handler is in place.
+_wait_for_file "$remote_state/control-ready.$mixed_token" ||
+  _fail "second signal: supervisor waits for its client"
+kill -HUP "$remote_pid"
+if _wait_for_processes_stopped "${second_signal_pids[@]}"; then
+  _pass "second signal: cleanup still stops every listener"
+else
+  _fail "second signal: cleanup still stops every listener"
+  kill -KILL "${second_signal_pids[@]}" 2>/dev/null || true
+fi
+second_signal_exit=0
+_reap "$remote_pid" "second signal" "$tmp/remote.stderr" || second_signal_exit=$?
+_assert_exit "second signal: keeps the first signal's status" 129 \
+  "$second_signal_exit"
+if [[ -e $second_signal_sent && ! -e $remote_state ]]; then
+  _pass "second signal: removes owned state"
+else
+  _fail "second signal: removes owned state"
+fi
+rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
+
 # The control handler's USR1 wake can land while the supervisor reaps a
 # listener. A caught signal ends wait early with a status above 128; taken as
 # the listener's status, it turned a clean exit into a retryable failure. A ps
