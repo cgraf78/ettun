@@ -683,6 +683,86 @@ else
   [[ -z $silent_transport_pid ]] || kill -KILL "$silent_transport_pid" 2>/dev/null || true
 fi
 
+# Ctrl-C without a terminal: a second INT forces the stop of an attached or an
+# unanswered session, and one INT is enough when the transport exits by itself.
+# Before Bash 5.1 a second INT cannot interrupt the first one's trap, so ettun
+# stops in a different way there. Run with such a Bash too where there is one:
+# /bin/bash on macOS is 3.2. ETTUN_TEST_OLD_BASH names another for a local run.
+int_bashes=("$BASH")
+old_bash="${ETTUN_TEST_OLD_BASH:-/bin/bash}"
+if "$old_bash" -c '((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 501))' 2>/dev/null; then
+  int_bashes+=("$old_bash")
+else
+  printf '  SKIP: second INT: no Bash before 5.1 at %s\n' "$old_bash"
+fi
+for int_bash in "${int_bashes[@]}"; do
+  int_version=$("$int_bash" -c 'printf %s "$BASH_VERSION"')
+  for int_case in attached unanswered single; do
+    int_label="second INT ($int_case, Bash $int_version)"
+    int_dir="$tmp/int-$int_case-$int_version"
+    mkdir -p "$int_dir/runtime"
+    int_attached="$int_dir/attached" int_silent='' int_linger=0
+    # The first INT has started the stop once this file exists.
+    int_stopping="$int_dir/eof"
+    if [[ $int_case == unanswered ]]; then
+      int_attached='' int_silent=1 int_stopping="$int_dir/token"
+    fi
+    [[ $int_case == single ]] || int_linger=$((3 * WAIT_DEADLINE_SECONDS))
+    # A background job of this script ignores INT, and Bash cannot trap a signal
+    # that it inherited as ignored. A full argv[0] makes $BASH, which runs
+    # ettun's worker, the same Bash.
+    PATH="$bin:$test_extended_system_path" \
+      TMPDIR="$int_dir/runtime" \
+      HOME="$test_home" \
+      XDG_STATE_HOME="$test_home/state" \
+      ETTUN_CLIENT_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+      ETTUN_TEST_TRANSPORT_PID="$int_dir/transport.pid" \
+      ETTUN_TEST_CONTROL_TOKEN="$int_dir/token" \
+      ETTUN_TEST_CONTROL_READY="$int_dir/ready" \
+      ETTUN_TEST_CONTROL_ATTACHED="$int_attached" \
+      ETTUN_TEST_CONTROL_EOF="$int_dir/eof" \
+      ETTUN_TEST_CONTROL_SILENT="$int_silent" \
+      ETTUN_TEST_CONTROL_LINGER="$int_linger" \
+      ETTUN_TRANSPORT="$bin/delayed-control-transport" \
+      "$test_python" -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.execv(sys.argv[1], sys.argv[1:])' \
+      "$int_bash" "$SCRIPT" gateway.example 10467 service.internal 443 \
+      </dev/null >"$int_dir/stdout" 2>"$int_dir/stderr" &
+    int_tunnel_pid=$!
+    int_transport_pid=
+    if _wait_for_file "$int_dir/transport.pid" &&
+      _wait_for_marker "${int_attached:-$int_dir/ready}"; then
+      read -r int_transport_pid <"$int_dir/transport.pid"
+      kill -INT "$int_tunnel_pid"
+      if ! _wait_for_marker "$int_stopping"; then
+        _fail "$int_label: the first INT starts a graceful stop"
+        kill -KILL "$int_tunnel_pid" 2>/dev/null || true
+      elif [[ $int_case != single ]]; then
+        kill -INT "$int_tunnel_pid"
+      fi
+    else
+      _fail "$int_label: the session starts"
+      kill -KILL "$int_tunnel_pid" 2>/dev/null || true
+    fi
+    int_exit=0
+    _reap "$int_tunnel_pid" "$int_label: launcher" "$int_dir/stderr" || int_exit=$?
+    _assert_exit "$int_label: ends with the INT status" 130 "$int_exit"
+    if [[ -n $int_transport_pid ]] &&
+      _wait_for_processes_stopped "$int_transport_pid"; then
+      _pass "$int_label: ends the transport"
+    else
+      _fail "$int_label: ends the transport"
+      [[ -z $int_transport_pid ]] || kill -KILL "$int_transport_pid" 2>/dev/null || true
+    fi
+    if compgen -G "$int_dir/runtime/ettun.*" >/dev/null; then
+      _fail "$int_label: removes the runtime directory"
+    else
+      _pass "$int_label: removes the runtime directory"
+    fi
+  done
+done
+
 delayed_transport_pid_file="$tmp/delayed-transport.pid"
 delayed_control_token_file="$tmp/delayed-control.token"
 PATH="$bin:$test_extended_system_path" \

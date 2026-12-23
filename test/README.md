@@ -14,7 +14,9 @@ load measurements.
 - `ettun-collision-test` covers retry classification, transport failures,
   provider-assigned port palettes, single-invocation adapters, client identity,
   validation, signal forwarding, stop latency before and after attachment,
-  parent death, and process-tree cleanup. The stop-latency and parent-death
+  parent death, and process-tree cleanup. The second-INT cases also run
+  `bin/ettun` with a Bash before 5.1 where there is one (`/bin/bash` on macOS,
+  or the one that `ETTUN_TEST_OLD_BASH` names). The stop-latency and parent-death
   cases run with ettun's builtin naps and again with its `sleep` fallback
   (`ETTUN_INTERNAL_NAP=sleep`). The attached and pre-attachment stop cases
   in its local-launch section, and the unanswered pre-attachment stop, put
@@ -29,9 +31,7 @@ load measurements.
   adapter. The Ctrl-C at a credential prompt and the second Ctrl-C during a
   graceful stop run in both nap modes, the latter with the exec recorder;
   the gate Ctrl-Z cases force the `sleep` fallback, since only an external
-  sleep can be stopped there. Where a Bash before 5.1 exists (`/bin/bash` on
-  macOS, or the one that `ETTUN_TEST_OLD_BASH` names), the second Ctrl-C and a
-  plain one-Ctrl-C stop also run with it.
+  sleep can be stopped there.
 - `ettun-restart-test` covers session restarts with a scripted transport that
   completes the real control handshake: a server that goes away and returns, a
   first session that ends before it is ready, with and without a reason reported
