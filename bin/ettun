@@ -1000,6 +1000,7 @@ umask 077
 # where a shell's pre-command terminal sequence can precede the first output.
 print_retry_marker() {
   printf '\\n%s\\n' "\$ettun_marker" >&2
+  report_failure "\$ettun_marker"
 }
 # Fatal markers carry the attempt token so unrelated adapter output cannot
 # forge a retryable or actionable remote failure.
@@ -1007,7 +1008,17 @@ fatal() {
   fatal_status=\$1
   fatal_reason=\$2
   printf 'ETTUN_FATAL:%s:%s:%s\n' "\$ettun_token" "\$fatal_status" "\$fatal_reason" >&2
+  # After an attachment timeout nobody is connected who could be told.
+  [ "\$fatal_reason" = attachment-timeout ] ||
+    report_failure "ETTUN_FATAL:\$ettun_token:\$fatal_status:\$fatal_reason"
   exit "\$fatal_status"
+}
+# An ET 7.0 client drops the terminal output above. Until it attaches, the
+# client polls the control port, so also remember the line for send_report.
+control_attached=0
+report_line=
+report_failure() {
+  [ "\$control_attached" -eq 1 ] || report_line=\$1
 }
 # Prefer socat for its transparent forked relay; retain ncat for small servers.
 if command -v socat >/dev/null 2>&1; then
@@ -1027,71 +1038,6 @@ fi
 # fd (observed: 3), within the 0-9 a portable redirection can name. socat
 # closes its listener in forked children itself.
 ettun_ncat_child_prefix='exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-;'
-mkdir -p "\$ettun_root" || fatal 74 state-root
-chmod 700 "\$ettun_root" || fatal 74 state-root
-if ! command -v flock >/dev/null 2>&1; then
-  printf 'ettun: remote startup serialization requires flock\\n' >&2
-  fatal 127 missing-flock
-fi
-startup_lock=\$ettun_root/.\$ettun_key.start.lock
-startup_lock_owned=0
-startup_lock_fd_open=0
-# The lock file is persistent; ownership is the open, flocked descriptor. Close
-# it explicitly once listeners and the owner record are published.
-release_startup_lock() {
-  if [ "\$startup_lock_fd_open" -eq 1 ]; then
-    exec 7>&-
-    startup_lock_fd_open=0
-    startup_lock_owned=0
-  fi
-}
-startup_abort() {
-  trap - EXIT HUP INT TERM
-  release_startup_lock
-}
-trap startup_abort EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-# The control handler wakes the supervisor with USR1 when its connection ends
-# (wake_supervisor below). USR1's default action would kill the supervisor and
-# strand its state, so catch it from the start, only recording the wake for
-# nap and reap. Subshells and exec'd commands reset a caught signal, so
-# listeners keep the default action.
-ettun_woken=0
-# Bash 5.1 can lose a child when a caught signal interrupts wait just as it
-# collects that child. Bash then believes the child still runs, and waiting for
-# it blocks for as long as any other child, such as the relay, lives. Remember
-# that a wake ever happened, so that later waits check first (see reap).
-ettun_wake_seen=0
-trap 'ettun_woken=1; ettun_wake_seen=1' USR1
-# POSIX sleep takes whole seconds; fractions are a common extension. Poll in
-# tenths where sleep accepts one, and count every bounded wait in polls of
-# seconds * ettun_hz, so a host whose sleep rejects fractions keeps 1 s polls
-# and no wall-clock bound gets shorter.
-if sleep 0.01 2>/dev/null; then
-  ettun_poll=0.1
-  ettun_hz=10
-else
-  ettun_poll=1
-  ettun_hz=1
-fi
-if ! { exec 7>>"\$startup_lock"; }; then
-  fatal 74 startup-lock-file
-fi
-startup_lock_fd_open=1
-startup_attempt=0
-while [ "\$startup_attempt" -lt \$((12 * ettun_hz)) ]; do
-  if flock -n 7; then
-    startup_lock_owned=1
-    break
-  fi
-  startup_attempt=\$((startup_attempt + 1))
-  sleep "\$ettun_poll"
-done
-if [ "\$startup_lock_owned" -ne 1 ]; then
-  fatal 73 startup-lock
-fi
 # Freeze each generation before discovering children so a relay cannot fork a
 # new connection handler beyond the cleanup snapshot.
 kill_tree() {
@@ -1120,6 +1066,99 @@ process_is_running() {
   case "\$process_state" in *Z*) return 1 ;; esac
   return 0
 }
+# POSIX sleep takes whole seconds; fractions are a common extension. Poll in
+# tenths where sleep accepts one, and count every bounded wait in polls of
+# seconds * ettun_hz, so a host whose sleep rejects fractions keeps 1 s polls
+# and no wall-clock bound gets shorter.
+if sleep 0.01 2>/dev/null; then
+  ettun_poll=0.1
+  ettun_hz=10
+else
+  ettun_poll=1
+  ettun_hz=1
+fi
+# Hand the remembered line to the client's next connection on the control port,
+# which already carried this script. This comes last, when the startup lock and
+# all ports are free again. Give up after about three seconds: the client may be
+# gone, or something else may hold the port.
+send_report() {
+  [ -n "\$report_line" ] || return 0
+  report_pid=
+  trap 'kill_tree "\$report_pid"; exit 129' HUP INT TERM
+  (
+    if [ "\$ettun_relay" = ncat ]; then
+      printf '%s\n' "\$report_line" | ncat --listen --send-only 127.0.0.1 "\$ettun_control_port"
+    else
+      printf '%s\n' "\$report_line" | socat -u - "TCP-LISTEN:\$ettun_control_port,bind=127.0.0.1,reuseaddr"
+    fi
+  ) >/dev/null 2>&1 &
+  report_pid=\$!
+  report_deadline=\$((\$(date +%s) + 4))
+  while process_is_running "\$report_pid"; do
+    if [ "\$(date +%s)" -ge "\$report_deadline" ]; then
+      kill_tree "\$report_pid"
+      return 0
+    fi
+    sleep "\$ettun_poll"
+  done
+  # ET must forward the line before this terminal session ends.
+  sleep 1
+}
+startup_lock=\$ettun_root/.\$ettun_key.start.lock
+startup_lock_owned=0
+startup_lock_fd_open=0
+# The lock file is persistent; ownership is the open, flocked descriptor. Close
+# it explicitly once listeners and the owner record are published.
+release_startup_lock() {
+  if [ "\$startup_lock_fd_open" -eq 1 ]; then
+    exec 7>&-
+    startup_lock_fd_open=0
+    startup_lock_owned=0
+  fi
+}
+startup_abort() {
+  trap - EXIT HUP INT TERM
+  release_startup_lock
+  send_report
+}
+trap startup_abort EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# The control handler wakes the supervisor with USR1 when its connection ends
+# (wake_supervisor below). USR1's default action would kill the supervisor and
+# strand its state, so catch it from the start, only recording the wake for
+# nap and reap. Subshells and exec'd commands reset a caught signal, so
+# listeners keep the default action.
+ettun_woken=0
+# Bash 5.1 can lose a child when a caught signal interrupts wait just as it
+# collects that child. Bash then believes the child still runs, and waiting for
+# it blocks for as long as any other child, such as the relay, lives. Remember
+# that a wake ever happened, so that later waits check first (see reap).
+ettun_wake_seen=0
+trap 'ettun_woken=1; ettun_wake_seen=1' USR1
+mkdir -p "\$ettun_root" || fatal 74 state-root
+chmod 700 "\$ettun_root" || fatal 74 state-root
+if ! command -v flock >/dev/null 2>&1; then
+  printf 'ettun: remote startup serialization requires flock\\n' >&2
+  fatal 127 missing-flock
+fi
+if ! { exec 7>>"\$startup_lock"; }; then
+  fatal 74 startup-lock-file
+fi
+startup_lock_fd_open=1
+startup_attempt=0
+while [ "\$startup_attempt" -lt \$((12 * ettun_hz)) ]; do
+  if flock -n 7; then
+    startup_lock_owned=1
+    break
+  fi
+  startup_attempt=\$((startup_attempt + 1))
+  sleep "\$ettun_poll"
+done
+if [ "\$startup_lock_owned" -ne 1 ]; then
+  fatal 73 startup-lock
+fi
 # Sleep in the background so that a USR1 wake ends the pause at once: a caught
 # signal makes wait return early with a status above 128. Return 1 after a
 # wake, and stop the interrupted sleep. Its output stays off the remote
@@ -1368,6 +1407,7 @@ cleanup() {
     rmdir "\$ettun_state" 2>/dev/null || :
   fi
   release_startup_lock
+  send_report
 }
 # Listener launch has small windows where a child exists but its PID is not yet
 # published. Defer signals across those windows, publish, then replay the signal.
@@ -1471,65 +1511,6 @@ if [ "\$pending_remote_signal" -ne 0 ]; then
 fi
 publish_owner
 : >"\$ettun_relay_gate" || fatal 74 relay-gate
-# Give each listener up to the one second this check has always allowed to
-# bind. A bind failure follows its exec within moments, so once every listener
-# has exec'd its relay (its command line names its port) or exited, stop after
-# one more poll. A later failure still ends the supervisor through the
-# data_relays_running checks below. A random local-relay collision is
-# retryable; the requested reverse port is fixed, so an unowned occupant is an
-# actionable failure rather than a reason to choose a new port.
-listener_execd() {
-  listener_command=\$(ps -ww -o command= -p "\$1" 2>/dev/null || :)
-  case "\$listener_command" in
-    *"127.0.0.1 \$2"|*"TCP-LISTEN:\$2,"*) return 0 ;;
-  esac
-  return 1
-}
-data_relays_execd() {
-  if [ "\$ettun_local_enabled" -eq 1 ] && process_is_running "\$relay_pid"; then
-    listener_execd "\$relay_pid" "\$ettun_relay_port" || return 1
-  fi
-  if [ "\$ettun_reverse_enabled" -eq 1 ] && process_is_running "\$reverse_pid"; then
-    listener_execd "\$reverse_pid" "\$ettun_reverse_port" || return 1
-  fi
-  return 0
-}
-bind_polls=0
-bind_grace=2
-while [ "\$bind_polls" -lt "\$ettun_hz" ]; do
-  sleep "\$ettun_poll"
-  bind_polls=\$((bind_polls + 1))
-  if data_relays_execd; then
-    bind_grace=\$((bind_grace - 1))
-    [ "\$bind_grace" -gt 0 ] || break
-  fi
-done
-data_relays_running() {
-  if [ "\$ettun_local_enabled" -eq 1 ]; then
-    process_is_running "\$relay_pid" || return 1
-  fi
-  if [ "\$ettun_reverse_enabled" -eq 1 ]; then
-    process_is_running "\$reverse_pid" || return 1
-  fi
-  return 0
-}
-fail_stopped_data_relay() {
-  if [ "\$ettun_local_enabled" -eq 1 ] &&
-    ! process_is_running "\$relay_pid"; then
-    reap "\$relay_pid"
-    relay_pid=
-    print_retry_marker
-    exit 75
-  fi
-  if [ "\$ettun_reverse_enabled" -eq 1 ] &&
-    ! process_is_running "\$reverse_pid"; then
-    reap "\$reverse_pid"
-    reverse_pid=
-    printf 'ettun: requested reverse listener is unavailable\\n' >&2
-    fatal 73 reverse-listener
-  fi
-}
-data_relays_running || fail_stopped_data_relay
 # Listener output is file-backed because ncat and socat expose different process
 # models. Read only complete lines and treat unauthenticated content as disposable.
 read_control_line() {
@@ -1596,6 +1577,70 @@ check_stop_listener() {
   fi
 }
 start_stop_listener
+# Give each listener up to the one second this check has always allowed to
+# bind. A bind failure follows its exec within moments, so once every listener
+# has exec'd its relay (its command line names its port) or exited, stop after
+# one more poll. A later failure still ends the supervisor through the
+# data_relays_running checks below. A random local-relay collision is
+# retryable; the requested reverse port is fixed, so an unowned occupant is an
+# actionable failure rather than a reason to choose a new port.
+listener_execd() {
+  listener_command=\$(ps -ww -o command= -p "\$1" 2>/dev/null || :)
+  case "\$listener_command" in
+    *"127.0.0.1 \$2"|*"TCP-LISTEN:\$2,"*) return 0 ;;
+  esac
+  return 1
+}
+listeners_execd() {
+  if process_is_running "\$stop_pid"; then
+    listener_execd "\$stop_pid" "\$ettun_stop_port" || return 1
+  fi
+  if [ "\$ettun_local_enabled" -eq 1 ] && process_is_running "\$relay_pid"; then
+    listener_execd "\$relay_pid" "\$ettun_relay_port" || return 1
+  fi
+  if [ "\$ettun_reverse_enabled" -eq 1 ] && process_is_running "\$reverse_pid"; then
+    listener_execd "\$reverse_pid" "\$ettun_reverse_port" || return 1
+  fi
+  return 0
+}
+bind_polls=0
+bind_grace=2
+while [ "\$bind_polls" -lt "\$ettun_hz" ]; do
+  sleep "\$ettun_poll"
+  bind_polls=\$((bind_polls + 1))
+  if listeners_execd; then
+    bind_grace=\$((bind_grace - 1))
+    [ "\$bind_grace" -gt 0 ] || break
+  fi
+done
+data_relays_running() {
+  if [ "\$ettun_local_enabled" -eq 1 ]; then
+    process_is_running "\$relay_pid" || return 1
+  fi
+  if [ "\$ettun_reverse_enabled" -eq 1 ]; then
+    process_is_running "\$reverse_pid" || return 1
+  fi
+  return 0
+}
+fail_stopped_data_relay() {
+  if [ "\$ettun_local_enabled" -eq 1 ] &&
+    ! process_is_running "\$relay_pid"; then
+    reap "\$relay_pid"
+    relay_pid=
+    print_retry_marker
+    exit 75
+  fi
+  if [ "\$ettun_reverse_enabled" -eq 1 ] &&
+    ! process_is_running "\$reverse_pid"; then
+    reap "\$reverse_pid"
+    reverse_pid=
+    printf 'ettun: requested reverse listener is unavailable\\n' >&2
+    fatal 73 reverse-listener
+  fi
+}
+data_relays_running || fail_stopped_data_relay
+# Find a busy stop port before a client can attach: it reads no report later.
+check_stop_listener
 # Bootstrap has finished, but the client can still disappear before it
 # holds a control stream. Share one wait budget across rejected handshakes.
 attach_seconds=120
@@ -1788,6 +1833,10 @@ bootstrap_payload=""
 runtime_dir=""
 control_attached=0
 session_attached=0
+startup_retry=0
+silent_sessions=0
+fatal_status=""
+fatal_reason=""
 restart_record=""
 restart_count=0
 restart_delay=0
@@ -2057,6 +2106,7 @@ cleanup_local() {
       "$runtime_dir/transport.pid" "$runtime_dir/control.attached" \
       "$runtime_dir/control.connected" \
       "$runtime_dir/control.stop" "$runtime_dir/transport.expired" \
+      "$runtime_dir/control.failure" "$runtime_dir/control.answered" \
       "$runtime_dir/transport.foreground" \
       "$runtime_dir/transport.foreground.failed" \
       "$runtime_dir/transport.interrupted" "$runtime_dir/transport.ready" \
@@ -2107,10 +2157,41 @@ owns_tunnel() {
   [[ -z "$owner" || "$owner" == "$tunnel_nonce" ]]
 }
 
-# Restarts begin only after a first session was ready, so a wrong host or a
-# failed first login still ends the launch at once.
+# Restarts begin only once a login worked, so a wrong host or a failed first
+# login still ends the launch at once. Until a session was ready, silent ones
+# count: a server without a tool that the bootstrap needs cannot say so to an ET
+# 7.0 client. One try with each port set rules out a busy control port. A server
+# that reports a missing tool fails every time.
 can_restart() {
-  [[ -n "$restart_record" ]] && ((ever_attached == 1))
+  [[ -n "$restart_record" ]] || return 1
+  ((ever_attached == 0)) || return 0
+  ((startup_retry == 1 && silent_sessions < MAX_RELAY_ATTEMPTS)) &&
+    [[ "$fatal_status" != 127 ]]
+}
+
+# Whether the login of the session that just ended worked: ET ended normally,
+# its control forward was up, or the supervisor reported a collision.
+login_worked() {
+  ((transport_status != REFUSED_STATUS)) &&
+    { ((transport_status == 0 || collision_seen == 1)) ||
+      [[ -e "$runtime_dir/control.connected" ]]; }
+}
+
+# Say what the remote supervisor reported about a session that never got ready.
+startup_failure() {
+  case "$fatal_reason" in
+    '') printf '%s did not say why' "$via_host" ;;
+    stale-owner)
+      printf 'an earlier copy of this tunnel did not stop on %s' "$via_host"
+      ;;
+    concurrent-owner | startup-lock)
+      printf 'another launch of this tunnel is starting on %s' "$via_host"
+      ;;
+    reverse-listener) printf 'the reverse port is in use on %s' "$via_host" ;;
+    missing-relay) printf '%s has neither socat nor ncat' "$via_host" ;;
+    missing-flock) printf '%s has no flock' "$via_host" ;;
+    *) printf '%s reported %s' "$via_host" "$fatal_reason" ;;
+  esac
 }
 
 # Another launch owns this tunnel now, so the session that ended was replaced.
@@ -2279,7 +2360,12 @@ control_handoff_helper() {
             fi
           fi
         elif [[ "$received_reply" == "$bootstrap_marker" ]]; then
+          : >"$runtime_dir/control.answered"
           printf '%s' "$bootstrap_payload" >&9 2>/dev/null || true
+        elif [[ "$received_reply" == "$marker" ||
+          "$received_reply" == "ETTUN_FATAL:$stop_token:"* ]]; then
+          # The session is about to end. The launcher reads this then.
+          printf '%s\n' "$received_reply" >"$runtime_dir/control.failure"
         fi
       fi
       exec 9>&- 9<&-
@@ -2303,7 +2389,7 @@ run_transport() {
   local worker_ready_deadline=0 worker_ready_timed_out=0
   local pre_attach_stop_signal=""
   local transport_job="" transport_reaped=0 use_terminal_handoff=0
-  local helper_status=0
+  local helper_status=0 fatal_line=""
 
   # tee processes drain adapter output into searchable logs without stealing its
   # controlling terminal. Keep stdin on fd 8 so the worker can authenticate
@@ -2312,6 +2398,7 @@ run_transport() {
   session_attached=0
   collision_seen=0
   fatal_status=''
+  fatal_reason=''
   # Each attempt runs this once. A retry removes the previous attempt's FIFOs
   # (nap.fifo included) so mkfifo cannot fail, and reopens fd 6 on the new one.
   remove_existing "$stdout_log" "$stderr_log" "$stdout_fifo" "$stderr_fifo" \
@@ -2361,6 +2448,7 @@ run_transport() {
   remove_existing "$runtime_dir/transport.pid" "$runtime_dir/control.attached" \
     "$runtime_dir/control.connected" \
     "$runtime_dir/control.stop" "$runtime_dir/transport.expired" \
+    "$runtime_dir/control.failure" "$runtime_dir/control.answered" \
     "$runtime_dir/transport.foreground" \
     "$runtime_dir/transport.foreground.failed" \
     "$runtime_dir/transport.interrupted" "$runtime_dir/transport.ready"
@@ -2612,13 +2700,19 @@ run_transport() {
   # a CRLF ending, or after a CR-terminated terminal sequence the shell printed
   # before running the command. Treat CR as a line break and still require an
   # exact line: the pty also echoes the typed command, which quotes the marker.
+  # A 7.0 client forwards none of it, so the supervisor also reports the line
+  # over the control port, which the helper saved.
+  [[ -e "$runtime_dir/control.failure" ]] || : >"$runtime_dir/control.failure"
   if log_has_line "$marker" "$stdout_log" ||
-    log_has_line "$marker" "$stderr_log"; then
+    log_has_line "$marker" "$stderr_log" ||
+    log_has_line "$marker" "$runtime_dir/control.failure"; then
     collision_seen=1
   fi
-  fatal_status=$(sed -n \
-    "s/.*ETTUN_FATAL:$stop_token:\([0-9][0-9]*\):.*/\1/p" \
-    "$stdout_log" "$stderr_log" | head -n 1)
+  fatal_line=$(sed -n \
+    "s/.*ETTUN_FATAL:$stop_token:\([0-9][0-9]*:[a-z0-9-]*\).*/\1/p" \
+    "$stdout_log" "$stderr_log" "$runtime_dir/control.failure" | head -n 1)
+  fatal_status=${fatal_line%%:*}
+  fatal_reason=${fatal_line#*:}
 }
 
 # Succeeds if a log holds LINE exactly, also treating CR as a line break.
@@ -2842,6 +2936,28 @@ if ((reverse_enabled == 1)); then
     "$reverse_port" "$reverse_target_host" "$reverse_target_port" "$via_host"
 fi
 
+# Set this round's four remote ports from the twenty values of the slot. The ten
+# odd ones come first.
+assign_slot_ports() {
+  local half=$((MAX_RELAY_ATTEMPTS * REMOTE_PORT_ROLE_COUNT / 2))
+  local rank=$((port_round * REMOTE_PORT_ROLE_COUNT)) role palette_index
+  local -a ports=()
+
+  for ((role = 0; role < REMOTE_PORT_ROLE_COUNT; role++, rank++)); do
+    if ((rank < half)); then
+      palette_index=$((2 * rank + (remote_port_slot + 1) % 2))
+    else
+      palette_index=$((2 * (rank - half) + remote_port_slot % 2))
+    fi
+    ports+=("$((RELAY_PORT_MIN + palette_index * REMOTE_PORT_SLOT_COUNT +
+      remote_port_slot))")
+  done
+  relay_port=${ports[0]}
+  control_remote_port=${ports[1]}
+  stop_remote_port=${ports[2]}
+  reverse_transport_port=${ports[3]}
+}
+
 # A remote port can become busy between selection and listener bind. Each attempt
 # gets a distinct relay/control/stop tuple and token; retry only a token-matched
 # collision marker, never an arbitrary ET or adapter failure.
@@ -2849,6 +2965,11 @@ fi
 # A session that ends after it was ready starts this over when restarts are on.
 # The port round keeps advancing then, because the server can still hold the
 # ports of the session that ended.
+#
+# Linux gives plain outgoing connections source ports of one parity, even by
+# default (see choose_local_control_port), so even remote ports collide with
+# them now and then. VIA's setting is unknown here, so expect the default and
+# use odd ports first.
 port_round=0
 for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++,
 port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
@@ -2859,17 +2980,10 @@ port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
     continue
   fi
   if [[ -n $remote_port_slot ]]; then
-    palette_index=$((port_round * REMOTE_PORT_ROLE_COUNT))
-    relay_port=$((RELAY_PORT_MIN +
-      palette_index * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
-    control_remote_port=$((RELAY_PORT_MIN + (
-      palette_index + 1) * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
-    stop_remote_port=$((RELAY_PORT_MIN + (
-      palette_index + 2) * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
-    reverse_transport_port=$((RELAY_PORT_MIN + (
-      palette_index + 3) * REMOTE_PORT_SLOT_COUNT + remote_port_slot))
+    assign_slot_ports
   else
-    relay_index=$(((port_seed + port_round * RELAY_PORT_STRIDE) % RELAY_PORT_SPAN))
+    # The role offsets are even, so every role gets an odd port.
+    relay_index=$((((port_seed + port_round * RELAY_PORT_STRIDE) % RELAY_PORT_SPAN) | 1))
     relay_port=$((RELAY_PORT_MIN + relay_index))
     control_remote_port=$((RELAY_PORT_MIN + (
       relay_index + CONTROL_PORT_OFFSET) % RELAY_PORT_SPAN))
@@ -2895,6 +3009,9 @@ port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
       reverse_target_port == control_remote_port ||
       reverse_target_port == stop_remote_port ||
       reverse_target_port == reverse_transport_port))); then
+    # A skipped set must not end a launch that restarts. The few route ports
+    # cannot rule out all five sets.
+    ! can_restart || attempt=$((attempt - 1))
     continue
   fi
   choose_status=0
@@ -2966,24 +3083,43 @@ port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
       restart_delay=0
     fi
   fi
-  if can_restart && ((transport_status != REFUSED_STATUS)); then
+  if login_worked; then
+    startup_retry=1
+  fi
+  if ((transport_status == 0 && collision_seen == 0)) &&
+    [[ -z "$fatal_status" && ! -e "$runtime_dir/control.answered" ]]; then
+    silent_sessions=$((silent_sessions + 1))
+  fi
+  # A collision before the tunnel was ready first tries the other port sets at
+  # once, unless the adapter permits one launch.
+  if can_restart && ((transport_status != REFUSED_STATUS)) &&
+    ((collision_seen == 0 || session_attached == 1 ||
+    transport_single_invocation == 1 ||
+    attempt + 1 == MAX_RELAY_ATTEMPTS)); then
     # Every cause gets the same treatment: ET exits 0 when the server no longer
     # knows the session, and nonzero while it cannot be reached.
-    wait_to_restart "the session on $via_host ended"
+    if ((session_attached == 1)); then
+      wait_to_restart "the session on $via_host ended"
+    elif ((collision_seen == 1)); then
+      wait_to_restart "a port for the tunnel was busy on $via_host"
+    else
+      wait_to_restart "the tunnel did not start: $(startup_failure)"
+    fi
     attempt=-1
     continue
   fi
   if [[ -n "$fatal_status" ]]; then
+    ((session_attached == 1)) ||
+      printf 'ettun: the tunnel did not start: %s\n' "$(startup_failure)" >&2
     exit "$fatal_status"
   fi
   busy_port="remote relay port"
   if ((collision_seen == 0)); then
-    # ET exits 0 when the remote command ends, whatever its status, and a 7.0
-    # client shows none of its output. Without this, a tunnel that never came up
-    # looks like one that was closed.
+    # ET exits 0 when the remote command ends, whatever its status. Without
+    # this, a tunnel that never came up looks like one that was closed.
     if ((transport_status == 0 && session_attached == 0)); then
-      printf 'ettun: the session on %s ended before the tunnel was ready; an earlier copy of this tunnel may not have stopped there\n' \
-        "$via_host" >&2
+      printf 'ettun: the session ended before the tunnel was ready, and %s\n' \
+        "$(startup_failure)" >&2
       exit "$UNATTACHED_STATUS"
     fi
     if ((transport_status == 0 || session_attached == 1)); then
@@ -3022,6 +3158,7 @@ port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
       "$busy_port" >&2
     exit 75
   fi
+  [[ -z "$restart_record" ]] || exit_if_replaced
   if ((attempt + 1 < MAX_RELAY_ATTEMPTS)); then
     printf 'ettun: %s was busy; retrying (%s/%s)\n' \
       "$busy_port" "$((attempt + 2))" "$MAX_RELAY_ATTEMPTS" >&2

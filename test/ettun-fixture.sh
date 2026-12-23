@@ -146,6 +146,10 @@ if [[ -r /proc/sys/net/ipv4/ip_local_port_range ]] &&
   [[ $range_low =~ ^[0-9]+$ ]]; then
   preferred_parity=$(((10#$range_low + 1) % 2))
 fi
+# In a slot of the preferred parity that parity is in the even palettes. The
+# first remote tuple takes the first four odd ports, so the first local control
+# candidate is palette eight when it is odd too, and palette zero otherwise.
+first_local_palette=$((8 * preferred_parity))
 
 _write_stub() {
   local path="$1"

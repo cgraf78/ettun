@@ -31,12 +31,14 @@ load measurements.
   the gate Ctrl-Z cases force the `sleep` fallback, since only an external
   sleep can be stopped there.
 - `ettun-restart-test` covers session restarts with a scripted transport that
-  completes the real control handshake: a server that goes away and returns,
-  the status record, the wait and a stop during it, refusals, a tunnel taken
-  over by another launch before or during a wait, runtime files removed during
-  a long session, a restart that hangs, a reverse route, a busy local port, and
-  Ctrl-C and foreground ownership on a pseudo-terminal. A unit check runs
-  ettun's own wait function to read the delays.
+  completes the real control handshake: a server that goes away and returns, a
+  first session that ends before it is ready, with and without a reason reported
+  over the control port, the status record, the wait and a stop during it,
+  refusals, a tunnel taken over by another launch before or during a wait,
+  runtime files removed during a long session, a restart that hangs, a reverse
+  route, a busy local port, and Ctrl-C and foreground ownership on a
+  pseudo-terminal. A unit check runs ettun's own wait function to read the
+  delays.
 - `ettun-default-test` characterizes the ET argv contract, generated bootstrap
   (including how each installed shell family parses the typed command inside
   and outside tmux) and remote supervisor, private remote state, authenticated
@@ -66,8 +68,9 @@ load measurements.
   that host traffic already held a port the scenario needed. The supervisor's
   poll bounds are checked with logging `sleep` stubs that accept or reject
   fractional seconds; a `ps` stub holds it in a listener's wait while a wake
-  arrives; and, with each available real relay, the control handler's wake
-  and the drain after an attached stream closes are checked end to end.
+  arrives; and, with each available real relay, the failure report on the
+  control port while another socket holds the relay port, the control handler's
+  wake and the drain after an attached stream closes are checked end to end.
   Loopback targets are pinned to the generated `localhost` relay commands,
   which each available real relay then runs against IPv4-only, IPv6-only,
   dual-stack, and absent services, checking that the service's close reaches

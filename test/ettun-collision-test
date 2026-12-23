@@ -410,9 +410,9 @@ _assert_exit "coordinated collision: retries to success" "$UNATTACHED_EXIT" "$ru
 _assert_contains "coordinated collision: first attempt stays in its palette" \
   '<10458:49159,' "$slot_mappings"
 _assert_contains "coordinated collision: second attempt stays in its palette" \
-  '<10458:52435,' "$slot_mappings"
-_assert_contains "coordinated collision: third attempt stays in its palette" \
   '<10458:55711,' "$slot_mappings"
+_assert_contains "coordinated collision: third attempt stays in its palette" \
+  '<10458:62263,' "$slot_mappings"
 
 ETTUN_TEST_LSOF_EXIT=1 \
   ETTUN_TEST_TRANSPORT="$bin/single-invocation-transport" \
