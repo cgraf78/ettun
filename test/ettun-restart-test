@@ -468,6 +468,10 @@ _finish_sessions "skipped port set"
 # A server that never answers may lack a tool that the bootstrap needs, so it
 # does not log in for ever.
 _start_sessions "early"
+# The waits before these sessions add up to about the whole deadline, so give
+# the last one a deadline of its own.
+_wait_for_sessions 4 || _fail "silent server: tries again"
+_wait_for_sessions 5 || _fail "silent server: tries the last port set"
 _finish_sessions "silent server"
 _assert_exit "silent server: ends" 69 "$restart_exit"
 _assert_eq "silent server: tries every port set once" \
