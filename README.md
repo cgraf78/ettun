@@ -176,6 +176,10 @@ endings, which ettun reads for the collision marker, so ettun's output then
 also shows the typed bootstrap line and the remote prompt; a 7.0 client
 forwards none of it.
 
+ET exits 0 when the remote command ends, whatever its status. If that happens
+before the tunnel is ready, ettun says so and exits with status 69. An earlier
+copy of the same tunnel that did not stop is one possible cause.
+
 ## Configuration
 
 | Variable | Purpose |
@@ -242,6 +246,8 @@ adapter's status. Stock ET 7.0 does not exit when a forward fails (ET 7.1 does
 when ssh_config sets `ExitOnForwardFailure yes`): it binds every address
 `localhost` resolves to (normally both families) and keeps whichever succeeds,
 so ettun connects to its control forward on `127.0.0.1` and then `::1`.
+An adapter that exits 0 before control attachment also ends ettun with status
+69, because no tunnel was ever ready.
 
 A `connect-v2` adapter which cannot safely be invoked again without repeating
 authentication or rebuilding private session state should also print
@@ -302,12 +308,14 @@ make it unlikely; it is accepted rather than guarded.
 
 The supervisor records private state beneath
 `${XDG_CACHE_HOME:-$HOME/.cache}/ettun`, serializes replacement with `flock`,
-and removes only state whose token and process ownership match. Random relay
+and removes only state whose token and process ownership match. A supervisor
+that accepted its stop request but still runs after five seconds is replaced
+together with its relays. Random relay
 bind collisions retry with a fresh token and port set, up to five attempts,
 except for an adapter declaring `single-invocation-v1` as described above, and
 except with an ET 7.0 client (stock or through an ET-backed adapter), which
-never shows ettun the remote marker: ettun then exits with ET's status (0) and
-no tunnel. A generated local control port taken between ettun's probe and the
+never shows ettun the remote marker: ettun then says that the session ended
+before the tunnel was ready and exits with status 69. A generated local control port taken between ettun's probe and the
 transport's bind follows the same policy, staying within any provider-assigned
 slot. A collision on the requested fixed reverse port fails immediately and
 actionably, as does losing the requested fixed local port, which is named in

@@ -379,7 +379,7 @@ unset ETTUN_TEST_COLLISIONS
 attempts=$(grep -c '^et$' "$log")
 mappings=$(sed -n '/^<--tunnel>$/{n;p;}' "$log")
 unique_mappings=$(printf '%s\n' "$mappings" | sort -u | wc -l | tr -d ' ')
-_assert_exit "relay collision: retries to success" 0 "$run_exit"
+_assert_exit "relay collision: retries to success" "$UNATTACHED_EXIT" "$run_exit"
 _assert_eq "relay collision: makes exactly three attempts" "3" "$attempts"
 _assert_eq "relay collision: selects a distinct mapping per attempt" "3" "$unique_mappings"
 _assert_contains "relay collision: preserves collision diagnostics" \
@@ -390,7 +390,7 @@ _assert_contains "relay collision: preserves collision diagnostics" \
 ETTUN_TEST_PTY_OUTPUT=1 ETTUN_TEST_COLLISIONS=2 \
   _run_ettun gateway.example 10459 service.internal 443
 unset ETTUN_TEST_PTY_OUTPUT ETTUN_TEST_COLLISIONS
-_assert_exit "pty-forwarded collision: retries to success" 0 "$run_exit"
+_assert_exit "pty-forwarded collision: retries to success" "$UNATTACHED_EXIT" "$run_exit"
 _assert_eq "pty-forwarded collision: makes exactly three attempts" "3" \
   "$(grep -c '^et$' "$log")"
 
@@ -406,7 +406,7 @@ ETTUN_REMOTE_PORT_SLOT_V1=7 ETTUN_TEST_COLLISIONS=2 \
   _run_ettun gateway.example 10458 service.internal 443
 unset ETTUN_REMOTE_PORT_SLOT_V1 ETTUN_TEST_COLLISIONS
 slot_mappings=$(sed -n '/^<--tunnel>$/{n;p;}' "$log")
-_assert_exit "coordinated collision: retries to success" 0 "$run_exit"
+_assert_exit "coordinated collision: retries to success" "$UNATTACHED_EXIT" "$run_exit"
 _assert_contains "coordinated collision: first attempt stays in its palette" \
   '<10458:49159,' "$slot_mappings"
 _assert_contains "coordinated collision: second attempt stays in its palette" \
@@ -473,7 +473,7 @@ ETTUN_TEST_ECHO_ARGS=1 \
   _run_ettun gateway.example 10443 service.internal 443
 unset ETTUN_TEST_ECHO_ARGS
 attempts=$(grep -c '^et$' "$log")
-_assert_exit "verbose transport: echoed argv does not forge a collision" 0 "$run_exit"
+_assert_exit "verbose transport: echoed argv does not forge a collision" "$UNATTACHED_EXIT" "$run_exit"
 _assert_eq "verbose transport: is not retried" "1" "$attempts"
 
 signal_transport_pid_file="$tmp/signal-transport.pid"
@@ -1238,9 +1238,9 @@ identity_second_exit=0
 _reap "$identity_second_pid" "client identity fallback: second launch" \
   "$tmp/identity-second.stderr" || identity_second_exit=$?
 _assert_exit "client identity fallback: elected launch succeeds" \
-  0 "$identity_first_exit"
+  "$UNATTACHED_EXIT" "$identity_first_exit"
 _assert_exit "client identity fallback: waiting launch succeeds" \
-  0 "$identity_second_exit"
+  "$UNATTACHED_EXIT" "$identity_second_exit"
 
 identity_race_file="$identity_race_state/client-id"
 identity_race_value=""
@@ -1435,7 +1435,7 @@ PATH="$bin:$test_extended_system_path" \
   ETTUN_TRANSPORT="$bin/closing-control-transport" \
   bash "$SCRIPT" gateway.example 10464 service.internal 443 \
   </dev/null >"$connect_dir/stdout" 2>"$connect_dir/stderr" || connect_exit=$?
-_assert_exit "connect rate: the transport's own exit ends the run" 0 "$connect_exit"
+_assert_exit "connect rate: the transport's own exit ends the run" "$UNATTACHED_EXIT" "$connect_exit"
 _assert_eq "connect rate: the helper keeps retrying a closing listener" \
   "$connect_limit" "$(wc -l <"$connect_dir/connects" | tr -d ' ')"
 connect_span=$(awk 'NR == 1 { first = $1 } { last = $1 } END { printf "%.2f", last - first }' \
@@ -1469,7 +1469,7 @@ for nap_mode in "${nap_modes[@]}"; do
     bash "$SCRIPT" gateway.example 10467 service.internal 443 \
     </dev/null >"$fd_dir/stdout" 2>"$fd_dir/stderr" 6<"$fd_dir/caller-fd" ||
     fd_exit=$?
-  _assert_exit "adapter descriptors$nap_label: the run succeeds" 0 "$fd_exit"
+  _assert_exit "adapter descriptors$nap_label: the run succeeds" "$UNATTACHED_EXIT" "$fd_exit"
   fd_result=$(cat "$fd_dir/result" 2>/dev/null)
   _assert_contains "adapter descriptors$nap_label: holds no nap FIFO" \
     "held=none" "$fd_result"

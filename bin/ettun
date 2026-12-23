@@ -33,6 +33,8 @@ REMOTE_PORT_SLOT_COUNT=$((RELAY_PORT_SPAN / (
 MAX_HANDOFF_RESUMES=8
 FOREGROUND_GATE_TIMEOUT=10
 REMOTE_COMMAND_MAX_BYTES=3072
+# EX_UNAVAILABLE: the transport ended cleanly before the tunnel was ready.
+UNATTACHED_STATUS=69
 # ET types --command into a login shell it has already started, so a startup
 # file that attaches to a multiplexer first would receive the command instead.
 # ET 7.0 and 7.1 both start the session's etterminal through the SSH bootstrap
@@ -1041,7 +1043,12 @@ trap 'exit 143' TERM
 # nap and reap. Subshells and exec'd commands reset a caught signal, so
 # listeners keep the default action.
 ettun_woken=0
-trap 'ettun_woken=1' USR1
+# Bash 5.1 can lose a child when a caught signal interrupts wait just as it
+# collects that child. Bash then believes the child still runs, and waiting for
+# it blocks for as long as any other child, such as the relay, lives. Remember
+# that a wake ever happened, so that later waits check first (see reap).
+ettun_wake_seen=0
+trap 'ettun_woken=1; ettun_wake_seen=1' USR1
 # POSIX sleep takes whole seconds; fractions are a common extension. Poll in
 # tenths where sleep accepts one, and count every bounded wait in polls of
 # seconds * ettun_hz, so a host whose sleep rejects fractions keeps 1 s polls
@@ -1113,21 +1120,43 @@ nap() {
   nap_status=0
   wait "\$nap_pid" || nap_status=\$?
   if [ "\$nap_status" -gt 128 ] && [ "\$ettun_woken" -eq 1 ]; then
+    # Do not wait for it again: the wake may have cost the shell its record.
     kill "\$nap_pid" 2>/dev/null || :
-    wait "\$nap_pid" 2>/dev/null || :
     return 1
   fi
   return 0
+}
+# Whether PID is still a child of this supervisor. The parent check keeps a
+# recycled PID from passing for a child that is gone.
+child_exists() {
+  kill -0 "\$1" 2>/dev/null || return 1
+  child_parent=\$(ps -o ppid= -p "\$1" 2>/dev/null | awk '{ print \$1 }' || :)
+  case "\$child_parent" in
+    "\$\$") return 0 ;;
+    # It just exited, or ps failed. Never disown a live child over the latter.
+    '') kill -0 "\$1" 2>/dev/null ;;
+    *) return 1 ;;
+  esac
 }
 # Reap a listener into reap_status. A wake that lands while wait blocks ends
 # it early with a status above 128, which would misreport a clean exit as a
 # failure, so wait again after each wake. Waiting again on a child already
 # collected repeats its status (or reports 127), so a real signal exit stands.
+#
+# No child can be lost before the first wake, so until then wait is exact. After
+# it, never wait for a child that is gone. Its status may be lost, so report 0:
+# the handler wakes the supervisor only for a committed attachment or stop,
+# where a finished listener is the normal end. A listener that was killed then
+# also counts as a normal end, because nothing can tell the two apart.
 reap() {
   while :; do
+    if [ "\$ettun_wake_seen" -eq 1 ] && ! child_exists "\$1"; then
+      reap_status=0
+      return 0
+    fi
     ettun_woken=0
     reap_status=0
-    wait "\$1" || reap_status=\$?
+    wait "\$1" 2>/dev/null || reap_status=\$?
     if [ "\$reap_status" -le 128 ] || [ "\$ettun_woken" -eq 0 ]; then
       return 0
     fi
@@ -1148,9 +1177,30 @@ kill_recorded_listener() {
       ;;
   esac
 }
+# Whether the recorded owner, still running, was told to stop and is safe to
+# kill. Its stop file holds its own token only after its private listener
+# received that token. The record must be unchanged, and the process must run
+# from the staging directory named after that token, which no recycled PID and
+# no other tunnel's supervisor does.
+owner_accepted_stop() {
+  case "\$current_token" in ''|*[!a-f0-9]*) return 1 ;; esac
+  accepted_token=
+  IFS= read -r accepted_token 2>/dev/null <"\$ettun_stop_file" || return 1
+  [ "\$accepted_token" = "\$current_token" ] || return 1
+  verify_token=
+  IFS=' ' read -r verify_token _ verify_pid _ 2>/dev/null <"\$ettun_owner" ||
+    return 1
+  [ "\$verify_token \$verify_pid" = "\$current_token \$current_pid" ] || return 1
+  accepted_command=\$(ps -ww -o command= -p "\$current_pid" 2>/dev/null || :)
+  case "\$accepted_command" in
+    "/bin/sh "*"/ettun-bootstrap.\$current_token/s") return 0 ;;
+  esac
+  return 1
+}
 if [ -d "\$ettun_state" ]; then
   # Ask the prior logical owner to stop through its authenticated control port.
-  # Reclamation below is allowed only after its supervisor is no longer live.
+  # Reclamation below is allowed only after its supervisor is no longer live,
+  # or once it accepted this request and still did not exit.
   old_token=
   old_control=
   old_pid=
@@ -1200,6 +1250,18 @@ if [ -d "\$ettun_state" ]; then
       ''|*[!0-9]*) ;;
       *) process_is_running "\$current_pid" && owner_live=1 ;;
     esac
+    if [ "\$owner_live" -eq 1 ] && owner_accepted_stop; then
+      # It had its whole grace period and is stuck. Its relays are its
+      # children, so this also frees their ports.
+      kill_tree "\$current_pid"
+      stop_wait=0
+      while process_is_running "\$current_pid" &&
+        [ "\$stop_wait" -lt \$((2 * ettun_hz)) ]; do
+        sleep "\$ettun_poll"
+        stop_wait=\$((stop_wait + 1))
+      done
+      process_is_running "\$current_pid" || owner_live=0
+    fi
     if [ "\$owner_live" -eq 0 ]; then
       verify_token=
       if [ -r "\$ettun_owner" ]; then
@@ -1263,26 +1325,18 @@ publish_owner() {
 # an old exiting supervisor from deleting state already adopted by a successor.
 cleanup() {
   trap - EXIT HUP INT TERM
-  if [ -n "\$control_pid" ]; then
-    kill_tree "\$control_pid"
-    wait "\$control_pid" 2>/dev/null || :
-    control_pid=
-  fi
-  if [ -n "\$stop_pid" ]; then
-    kill_tree "\$stop_pid"
-    wait "\$stop_pid" 2>/dev/null || :
-    stop_pid=
-  fi
-  if [ -n "\$relay_pid" ]; then
-    kill_tree "\$relay_pid"
-    wait "\$relay_pid" 2>/dev/null || :
-    relay_pid=
-  fi
-  if [ -n "\$reverse_pid" ]; then
-    kill_tree "\$reverse_pid"
-    wait "\$reverse_pid" 2>/dev/null || :
-    reverse_pid=
-  fi
+  trap '' USR1
+  for cleanup_pid in \$control_pid \$stop_pid \$relay_pid \$reverse_pid; do
+    child_exists "\$cleanup_pid" || continue
+    kill_tree "\$cleanup_pid"
+    # It exists and no wake can interrupt this, so wait cannot lose it. Going
+    # through reap would let the shell report the kill on the terminal first.
+    wait "\$cleanup_pid" 2>/dev/null || :
+  done
+  control_pid=
+  stop_pid=
+  relay_pid=
+  reverse_pid=
   owner_token=
   if [ -r "\$ettun_owner" ]; then
     IFS=' ' read -r owner_token _ <"\$ettun_owner" || :
@@ -1446,14 +1500,14 @@ data_relays_running() {
 fail_stopped_data_relay() {
   if [ "\$ettun_local_enabled" -eq 1 ] &&
     ! process_is_running "\$relay_pid"; then
-    wait "\$relay_pid" 2>/dev/null || :
+    reap "\$relay_pid"
     relay_pid=
     print_retry_marker
     exit 75
   fi
   if [ "\$ettun_reverse_enabled" -eq 1 ] &&
     ! process_is_running "\$reverse_pid"; then
-    wait "\$reverse_pid" 2>/dev/null || :
+    reap "\$reverse_pid"
     reverse_pid=
     printf 'ettun: requested reverse listener is unavailable\\n' >&2
     fatal 73 reverse-listener
@@ -1505,7 +1559,7 @@ check_stop_listener() {
     fi
     # Discard unauthenticated data and recreate a clean one-shot listener.
     if process_is_running "\$stop_pid"; then kill_tree "\$stop_pid"; fi
-    wait "\$stop_pid" 2>/dev/null || :
+    reap "\$stop_pid"
     stop_pid=
     start_stop_listener
     return
@@ -1597,7 +1651,7 @@ while data_relays_running; do
   fi
   if ! data_relays_running; then
     if process_is_running "\$control_pid"; then kill_tree "\$control_pid"; fi
-    wait "\$control_pid" 2>/dev/null || :
+    reap "\$control_pid"
     control_pid=
     fail_stopped_data_relay
   fi
@@ -1616,7 +1670,7 @@ while data_relays_running; do
     check_stop_listener
     if ! data_relays_running; then
       if process_is_running "\$control_pid"; then kill_tree "\$control_pid"; fi
-      wait "\$control_pid" 2>/dev/null || :
+      reap "\$control_pid"
       control_pid=
       fail_stopped_data_relay
     fi
@@ -2724,6 +2778,15 @@ for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++)); do
   fi
   busy_port="remote relay port"
   if ((collision_seen == 0)); then
+    # ET exits 0 when the remote command ends, whatever its status, and a 7.0
+    # client shows none of its output. Without this, a tunnel that never came up
+    # looks like one that was closed.
+    if ((transport_status == 0)) &&
+      [[ ! -e "$runtime_dir/control.attached" ]]; then
+      printf 'ettun: the session on %s ended before the tunnel was ready; an earlier copy of this tunnel may not have stopped there\n' \
+        "$via_host" >&2
+      exit "$UNATTACHED_STATUS"
+    fi
     if ((transport_status == 0)) ||
       [[ -e "$runtime_dir/control.attached" ]]; then
       exit "$transport_status"
