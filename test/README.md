@@ -14,7 +14,9 @@ load measurements.
 - `ettun-collision-test` covers retry classification, transport failures,
   provider-assigned port palettes, single-invocation adapters, client identity,
   validation, signal forwarding, stop latency before and after attachment,
-  parent death, and process-tree cleanup. The stop-latency and parent-death
+  parent death, and process-tree cleanup. The second-INT cases also run
+  `bin/ettun` with a Bash before 5.1 where there is one (`/bin/bash` on macOS,
+  or the one that `ETTUN_TEST_OLD_BASH` names). The stop-latency and parent-death
   cases run with ettun's builtin naps and again with its `sleep` fallback
   (`ETTUN_INTERNAL_NAP=sleep`). The attached and pre-attachment stop cases
   in its local-launch section, and the unanswered pre-attachment stop, put

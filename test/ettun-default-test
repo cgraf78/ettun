@@ -1256,7 +1256,7 @@ _snapshot_static_checks() {
 _stop_nap_static_checks() {
   local name body
 
-  for name in stop_transport finish_control_helper; do
+  for name in end_transport finish_control_helper; do
     body=$(_function_body "$name")
     _assert_eq "stop nap static: $name takes no plain nap" "" \
       "$(grep -E '(^|[^a-z_])(nap|launcher_sleep|sleep) ' <<<"$body" | grep -v '^ *#')"

@@ -58,7 +58,12 @@ configuration variables, and the adapter protocol.
   single full-table argv, the matcher, the lookups' callers, and the
   snapshot's lifetime.
 - The README names Bash 3.2 as the minimum but says CI does not test it:
-  there is no `macos-bash32` job and the macOS leg runs Homebrew Bash. On
+  there is no `macos-bash32` job and the macOS leg runs Homebrew Bash. The
+  one exception is the second-INT loop in `ettun-collision-test`, which also
+  runs `bin/ettun` with a Bash before 5.1 (`/bin/bash` on macOS, or
+  `ETTUN_TEST_OLD_BASH`), because `stop_transport` works differently there.
+  It uses no terminal: with one, stock macOS Bash 3.2 hangs after login,
+  because its `fg` does not return when the control helper stops the job. On
   macOS, check with `PATH="/bin:$PATH" test/run`. `/bin/bash test/run` runs
   only the runner under 3.2: the suites and `bin/ettun` find `bash` on PATH.
 

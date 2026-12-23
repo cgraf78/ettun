@@ -1910,7 +1910,7 @@ PY
   # sleep. The launcher's own job-control pauses keep launcher_sleep (a
   # re-foreground after a stop is timing-dependent), so only its children are
   # excused, by parent PID, and only until the first Ctrl-C: from then on the
-  # launcher waits in stop_transport's naps, which the second Ctrl-C
+  # launcher waits in end_transport's naps, which the second Ctrl-C
   # interrupts. This case runs ettun with the suite's own Bash.
   if [[ $nap_mode == builtin ]] && ((BASH_VERSINFO[0] >= 5)); then
     _assert_eq "graceful stop: the recorder sees ettun's own launches" 1 \
