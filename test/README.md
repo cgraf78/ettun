@@ -16,8 +16,10 @@ load measurements.
   validation, signal forwarding, stop latency before and after attachment,
   parent death, and process-tree cleanup. The second-INT cases also run
   `bin/ettun` with a Bash before 5.1 where there is one (`/bin/bash` on macOS,
-  or the one that `ETTUN_TEST_OLD_BASH` names). The stop-latency and parent-death
-  cases run with ettun's builtin naps and again with its `sleep` fallback
+  or the one that `ETTUN_TEST_OLD_BASH` names). With Bash 3.2 there, a case on a
+  pseudo-terminal checks that `ettun` refuses the Bash of macOS. The
+  stop-latency and parent-death cases run with ettun's builtin naps and again
+  with its `sleep` fallback
   (`ETTUN_INTERNAL_NAP=sleep`). The attached and pre-attachment stop cases
   in its local-launch section, and the unanswered pre-attachment stop, put
   the fixture's exec recorder on ettun's PATH and check which recorded tools

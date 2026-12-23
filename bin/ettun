@@ -2953,6 +2953,16 @@ unset ETTUN_REMOTE_PORT_SLOT_V1 ETTUN_TRANSPORT_SINGLE_INVOCATION_V1 \
 if [[ -n "${ETTUN_TRANSPORT:-}" && $jump_host_set -eq 1 ]]; then
   die_usage "--jump-host requires stock ET"
 fi
+# In a script, the Bash 3.2 that macOS ships never reports a stopped job: `fg`
+# and `wait` go on waiting. The handoff after login stops the transport to take
+# the terminal back, so there it would hang for ever. Without a terminal there is
+# no handoff, and Bash 3.2 on Linux does report the stop.
+if [[ -t 0 && $OSTYPE == darwin* ]] &&
+  ((BASH_VERSINFO[0] == 3 && BASH_VERSINFO[1] == 2)); then
+  printf 'ettun: the Bash %s that comes with macOS cannot run ettun in a terminal; install a newer Bash (for example: brew install bash) and put it first on PATH\n' \
+    "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" >&2
+  exit "$REFUSED_STATUS"
+fi
 if ((local_enabled == 1)); then
   # Without ss, list the socket table once here; the first control-port
   # choice below reuses it (see take_port_snapshot).

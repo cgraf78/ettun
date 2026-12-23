@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/cgraf78/ettun/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/cgraf78/ettun/actions/workflows/test.yml?query=branch%3Amain)
 [![License](https://img.shields.io/badge/license-MIT-67ac09)](LICENSE)
-[![Bash](https://img.shields.io/badge/bash-%3E%3D3.2%20%283.2%20not%20CI--tested%29-blue)](#requirements)
+[![Bash](https://img.shields.io/badge/bash-%3E%3D3.2%20%28macOS%3A%20newer%29-blue)](#requirements)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL%20%7C%20Termux-lightgrey)](#requirements)
 
 `ettun` exposes a TCP endpoint reachable from an Eternal Terminal server at a
@@ -43,8 +43,8 @@ curl -fsSL https://raw.githubusercontent.com/cgraf78/ettun/main/install.sh | bas
 This keeps a durable managed checkout under `$XDG_DATA_HOME` when that path is
 absolute, or under `$HOME/.local/share` otherwise, and publishes a link to its
 `ettun` command. It does not use a release asset or copy a second runtime tree.
-Git and Bash 3.2 or newer are required; CI tests only newer Bash (see
-[Requirements](#requirements)).
+Git and Bash 3.2 or newer are required, and macOS needs a newer Bash than its own
+to run `ettun` in a terminal (see [Requirements](#requirements)).
 
 To choose and manage the checkout yourself instead:
 
@@ -110,8 +110,10 @@ ends at confirmation. Established tunnels can still resume after an outage.
 
 The client needs:
 
-- Bash 3.2 or newer (CI runs only newer Bash, so stock macOS `/bin/bash`
-  3.2 is not CI-tested);
+- Bash 3.2 or newer. In a terminal on macOS, the system's own `/bin/bash` 3.2
+  does not work, and `ettun` refuses to start with it: install a newer Bash, for
+  example with `brew install bash`, and put it first on `PATH`. CI tests mostly
+  newer Bash;
 - the `et` client (ET 7.0 or newer), unless a custom transport adapter is
   configured;
 - `base64`, `gzip`, and one of `sha256sum`, `shasum`, or `openssl`;
