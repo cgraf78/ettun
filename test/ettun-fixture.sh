@@ -10,6 +10,7 @@ unset TMUX TMUX_PANE HERDR_ENV
 # Cases choose ettun's nap mode and socket-table snapshot explicitly (see
 # _nap_mode below and the snapshot cases in ettun-default-test).
 unset ETTUN_INTERNAL_NAP ETTUN_INTERNAL_PORT_SNAPSHOT
+unset ETTUN_INTERNAL_RESTART_DELAY
 
 # A non-interactive shell starts an asynchronous simple command (`suite &`)
 # with SIGINT and SIGQUIT ignored, and a Bash started that way can neither

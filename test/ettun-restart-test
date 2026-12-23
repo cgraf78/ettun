@@ -240,7 +240,9 @@ _start_sessions() {
   _launch_sessions "$@"
 }
 
-# _launch_sessions SESSIONS [NAME=VALUE...] - the same for restart_route.
+# _launch_sessions SESSIONS [NAME=VALUE...] - the same for restart_route. Waits
+# between sessions are short unless -u ETTUN_INTERNAL_RESTART_DELAY is given,
+# for the cases that act during a wait and one plain recovery.
 _launch_sessions() {
   local sessions="$1"
   shift
@@ -261,6 +263,7 @@ _launch_sessions() {
     ETTUN_TEST_WAIT_SECONDS="$WAIT_DEADLINE_SECONDS" \
     ETTUN_TEST_RELEASE="$restart_dir/release" \
     ETTUN_TRANSPORT="$bin/session-transport" \
+    ETTUN_INTERNAL_RESTART_DELAY=short \
     ETTUN_SESSION_RESTART_V1="$restart_record" ETTUN_UNATTENDED=ambient \
     env "$@" ${restart_driver[@]+"${restart_driver[@]}"} \
     bash "$SCRIPT" gateway.example "${restart_route[@]}" \
@@ -290,7 +293,8 @@ _session_words() {
 
 # An ET server reboots: the ready session ends with status 0, the server stays
 # away for two attempts, and then answers again.
-_start_sessions "end fail fail hold"
+reboot_began=$SECONDS
+_start_sessions "end fail fail hold" -u ETTUN_INTERNAL_RESTART_DELAY
 if _wait_for_line_containing "$restart_record" $'restarting\t1'; then
   _pass "server reboot: records the restart while it waits"
 else
@@ -300,6 +304,13 @@ if _wait_for_sessions 4; then
   _pass "server reboot: keeps trying until the server is back"
 else
   _fail "server reboot: keeps trying until the server is back"
+fi
+# The delays are 1, 2 and 4 seconds, plus jitter. Everything else here only has
+# upper limits, so this alone notices if the short test delay is always on.
+if ((SECONDS - reboot_began >= 7)); then
+  _pass "server reboot: waits longer before each attempt"
+else
+  _fail "server reboot: waits longer before each attempt"
 fi
 _assert_eq "server reboot: runs each session once" \
   "end fail fail hold" "$(_session_words)"
@@ -339,7 +350,7 @@ else
 fi
 
 # Stop while waiting.
-_start_sessions "end fail"
+_start_sessions "end fail" -u ETTUN_INTERNAL_RESTART_DELAY
 _wait_for_line_containing "$restart_record" $'restarting\t3' ||
   _fail "stop while waiting: reaches a longer wait"
 restart_start=$(_now)
@@ -468,8 +479,6 @@ _finish_sessions "skipped port set"
 # A server that never answers may lack a tool that the bootstrap needs, so it
 # does not log in for ever.
 _start_sessions "early"
-# The waits before these sessions add up to about the whole deadline, so give
-# the last one a deadline of its own.
 _wait_for_sessions 4 || _fail "silent server: tries again"
 _wait_for_sessions 5 || _fail "silent server: tries the last port set"
 _finish_sessions "silent server"
@@ -538,7 +547,7 @@ _assert_file_content "replaced tunnel: keeps the other launch's record" \
 
 # The same, by a real launch that starts during the wait and knows nothing of
 # restarts. Its own transport is still connecting when the wait ends.
-_start_sessions "end fail"
+_start_sessions "end fail" -u ETTUN_INTERNAL_RESTART_DELAY
 # A wait of eight seconds leaves the other launch time to start.
 _wait_for_line_containing "$restart_record" $'restarting\t4' ||
   _fail "takeover during a wait: reaches the wait"
@@ -707,7 +716,7 @@ _assert_exit "terminal: a hung restart is ended and tried again" \
 restart_dir="$tmp/restart-$((restart_port + 1))"
 restart_driver=("$test_python" "$terminal_driver"
   "$restart_dir/status/restarts" $'restarting\t2')
-_start_sessions "end fail"
+_start_sessions "end fail" -u ETTUN_INTERNAL_RESTART_DELAY
 _finish_sessions "terminal wait"
 _assert_exit "terminal: Ctrl-C ends the wait" 130 "$restart_exit"
 restart_driver=()
@@ -730,7 +739,7 @@ done
 # The real waits take minutes, so run ettun's own function with a counting nap.
 restart_unit="$tmp/restart-unit.bash"
 {
-  grep -E '^RESTART_(MAX_DELAY|STABLE_SECONDS)=' "$SCRIPT"
+  grep -E '^RESTART_(MAX_DELAY|STABLE_SECONDS|DELAY_SECOND)=' "$SCRIPT"
   sed -n '/^wait_to_restart() {$/,/^}$/p' "$SCRIPT"
 } >"$restart_unit"
 _assert_eq "restart delay: doubles up to its maximum" "1 2 4 8 16 30 30 " "$(

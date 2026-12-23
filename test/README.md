@@ -38,7 +38,9 @@ load measurements.
   runtime files removed during a long session, a restart that hangs, a reverse
   route, a busy local port, and Ctrl-C and foreground ownership on a
   pseudo-terminal. A unit check runs ettun's own wait function to read the
-  delays.
+  delays. The cases that stop or replace a launch during a wait, and one plain
+  recovery, use the real delays; the rest shorten them
+  (`ETTUN_INTERNAL_RESTART_DELAY=short`).
 - `ettun-default-test` characterizes the ET argv contract, generated bootstrap
   (including how each installed shell family parses the typed command inside
   and outside tmux) and remote supervisor, private remote state, authenticated
