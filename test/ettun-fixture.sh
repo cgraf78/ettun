@@ -964,6 +964,11 @@ _decode_remote_payload() {
   printf '%s' "$payload" | base64 -D 2>/dev/null | gzip -dc
 }
 
+# Stub transports exit 0 without ever attaching a control stream, which ettun
+# reports as a tunnel that was never ready. For them this status is success.
+# shellcheck disable=SC2034 # Read by the suites.
+UNATTACHED_EXIT=69
+
 _run_ettun() {
   : >"$log"
   stdout="$tmp/stdout"

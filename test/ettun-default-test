@@ -534,7 +534,7 @@ PY
     probe_mapping=$(sed -n '/^<--tunnel>$/{n;s/^<\(.*\)>$/\1/p;q;}' "$log")
     probe_control=${probe_mapping##*,}
     probe_control=${probe_control%%:*}
-    _assert_exit "$label: slotted launch succeeds" 0 "$run_exit"
+    _assert_exit "$label: slotted launch succeeds" "$UNATTACHED_EXIT" "$run_exit"
     if [[ $probe_control =~ ^[0-9]+$ ]] &&
       ((probe_control >= 49152 && (
       probe_control - 49152) % 819 == probe_slot)); then
@@ -565,7 +565,7 @@ PY
   _run_losing control bind "$probe_path"
   lost_control=$(cat "$occupy_request" 2>/dev/null)
   lost_mappings=$(sed -n '/^losing$/{n;p;}' "$log")
-  _assert_exit "$label: lost control port retries to success" 0 "$run_exit"
+  _assert_exit "$label: lost control port retries to success" "$UNATTACHED_EXIT" "$run_exit"
   _assert_eq "$label: lost control port reinvokes the adapter once" \
     2 "$(grep -c '^losing$' "$log")"
   _assert_contains "$label: lost control port diagnostic names the port" \
@@ -636,7 +636,7 @@ PY
     "localhost:$free_port is now in use" "$(<"$stderr")"
 
   _run_losing control bind "$probe_path" ETTUN_TEST_OCCUPY_EXIT=0
-  _assert_exit "$label: lost control port after success keeps the success" 0 \
+  _assert_exit "$label: lost control port after success keeps the success" "$UNATTACHED_EXIT" \
     "$run_exit"
   _assert_eq "$label: lost control port after success is not reinvoked" \
     1 "$(grep -c '^losing$' "$log")"
@@ -1378,7 +1378,7 @@ _select_local_remote_launch() {
   local local_port="${1:-10443}" port_scope="${2:-control}" _
   for _ in {1..20}; do
     _capture_default_launch "$local_port"
-    if [[ "$run_exit" -ne 0 || ! "$relay_port" =~ ^[0-9]+$ ||
+    if [[ "$run_exit" -ne $UNATTACHED_EXIT || ! "$relay_port" =~ ^[0-9]+$ ||
       ! "$control_local_port" =~ ^[0-9]+$ ||
       ! "$control_remote_port" =~ ^[0-9]+$ ]]; then
       _fail "default fixture: launch failed or produced a malformed port mapping"
@@ -1401,7 +1401,9 @@ _select_local_remote_launch() {
 
 _capture_default_launch
 
-_assert_exit "default launch: succeeds" 0 "$run_exit"
+_assert_exit "default launch: succeeds" "$UNATTACHED_EXIT" "$run_exit"
+_assert_contains "default launch: explains a session that ended too early" \
+  "ended before the tunnel was ready" "$(cat "$stderr")"
 _assert_contains "default launch: runs ET without a terminal" $'et\n<--no-terminal>' "$commands"
 _assert_contains "default launch: enables ET keepalives" $'<--keepalive>\n<5>' "$commands"
 _assert_contains "default launch: passes the complete stock ET option prefix" \
@@ -1532,7 +1534,7 @@ _run_ettun gateway.example \
   --reverse 22022 127.0.0.1 22
 mixed_commands=$(cat "$log")
 mixed_output=$(cat "$stdout")
-_assert_exit "mixed routes: launch succeeds" 0 "$run_exit"
+_assert_exit "mixed routes: launch succeeds" "$UNATTACHED_EXIT" "$run_exit"
 _assert_contains "mixed routes: keeps the local ET mapping" \
   $'<--tunnel>\n<10444:' "$mixed_commands"
 _assert_contains "mixed routes: adds a separate reverse ET mapping" \
@@ -1632,7 +1634,7 @@ _assert_contains "mixed routes: socat relay keeps a non-loopback target" \
 loopback_remote=''
 for loopback_host in localhost 127.0.0.1; do
   _run_ettun gateway.example 10446 "$loopback_host" 8080
-  _assert_exit "loopback target ($loopback_host): launch succeeds" 0 "$run_exit"
+  _assert_exit "loopback target ($loopback_host): launch succeeds" "$UNATTACHED_EXIT" "$run_exit"
   _assert_contains "loopback target ($loopback_host): reports the requested target" \
     "localhost:10446 -> $loopback_host:8080" "$(cat "$stdout")"
   if [[ ! -s $bootstrap_payload_file ]]; then
@@ -1651,7 +1653,7 @@ _run_ettun gateway.example --reverse 22023 127.0.0.1 22
 reverse_only_commands=$(cat "$log")
 reverse_only_output=$(cat "$stdout")
 reverse_only_remote=$(_decode_remote_payload "$(<"$bootstrap_payload_file")")
-_assert_exit "reverse-only route: launch succeeds" 0 "$run_exit"
+_assert_exit "reverse-only route: launch succeeds" "$UNATTACHED_EXIT" "$run_exit"
 _assert_contains "reverse-only route: keeps the private control mapping" \
   $'<--tunnel>\n<' "$reverse_only_commands"
 _assert_contains "reverse-only route: adds the reverse ET mapping" \
@@ -1669,7 +1671,7 @@ standalone_ports=$(sed -n \
   's/^10454:\([0-9][0-9]*\),\([0-9][0-9]*\):[0-9][0-9]*$/\1 \2/p' \
   <<<"$standalone_mapping")
 read -r standalone_relay_port standalone_control_port <<<"$standalone_ports"
-_assert_exit "standalone same-host route: launch succeeds" 0 "$run_exit"
+_assert_exit "standalone same-host route: launch succeeds" "$UNATTACHED_EXIT" "$run_exit"
 if [[ $standalone_relay_port =~ ^[0-9]+$ &&
   $standalone_control_port =~ ^[0-9]+$ &&
   $standalone_relay_port != "$standalone_control_port" ]]; then
@@ -1684,7 +1686,7 @@ ETTUN_REMOTE_PORT_SLOT_V1=0 _run_ettun gateway.example \
   --reverse 22024 127.0.0.1 22
 unset ETTUN_REMOTE_PORT_SLOT_V1
 slot_zero_commands=$(<"$log")
-_assert_exit "remote port slot v1: first coordinated route succeeds" 0 "$run_exit"
+_assert_exit "remote port slot v1: first coordinated route succeeds" "$UNATTACHED_EXIT" "$run_exit"
 _assert_contains "remote port slot v1: first palette owns the relay port" \
   $'<--tunnel>\n<10455:49152,' "$slot_zero_commands"
 _assert_contains "remote port slot v1: first palette owns the control port" \
@@ -1708,7 +1710,7 @@ ETTUN_REMOTE_PORT_SLOT_V1=0 _run_ettun gateway.example \
   --reverse 22025 127.0.0.1 52428
 unset ETTUN_REMOTE_PORT_SLOT_V1
 slot_target_commands=$(<"$log")
-_assert_exit "remote port slot v1: delayed reverse target succeeds" 0 \
+_assert_exit "remote port slot v1: delayed reverse target succeeds" "$UNATTACHED_EXIT" \
   "$run_exit"
 _assert_contains \
   "remote port slot v1: local control avoids the reverse target port" \
@@ -1720,7 +1722,7 @@ ETTUN_REMOTE_PORT_SLOT_V1=0 _run_ettun gateway.example \
   --local 49152 service.internal 443
 unset ETTUN_REMOTE_PORT_SLOT_V1
 slot_local_commands=$(<"$log")
-_assert_exit "remote port slot v1: colliding local endpoint succeeds" 0 \
+_assert_exit "remote port slot v1: colliding local endpoint succeeds" "$UNATTACHED_EXIT" \
   "$run_exit"
 _assert_contains \
   "remote port slot v1: generated tuple avoids the local endpoint" \
@@ -1731,7 +1733,7 @@ ETTUN_REMOTE_PORT_SLOT_V1=0 _run_ettun gateway.example \
   --local 10456 127.0.0.1 49971
 unset ETTUN_REMOTE_PORT_SLOT_V1
 slot_destination_commands=$(<"$log")
-_assert_exit "remote port slot v1: colliding destination endpoint succeeds" 0 \
+_assert_exit "remote port slot v1: colliding destination endpoint succeeds" "$UNATTACHED_EXIT" \
   "$run_exit"
 _assert_contains \
   "remote port slot v1: generated tuple avoids the destination endpoint" \
@@ -1741,7 +1743,7 @@ _assert_contains \
 ETTUN_REMOTE_PORT_SLOT_V1=1 _run_ettun gateway.example 10456 service.internal 443
 unset ETTUN_REMOTE_PORT_SLOT_V1
 slot_one_commands=$(<"$log")
-_assert_exit "remote port slot v1: second coordinated route succeeds" 0 "$run_exit"
+_assert_exit "remote port slot v1: second coordinated route succeeds" "$UNATTACHED_EXIT" "$run_exit"
 _assert_contains "remote port slot v1: adjacent palettes do not overlap" \
   $'<--tunnel>\n<10456:49153,' "$slot_one_commands"
 _assert_contains "remote port slot v1: second palette owns its control port" \
@@ -2856,6 +2858,87 @@ for poll_mode in fractional integer-only; do
     _fail "poll bounds ($poll_mode): leaves the live owner's state"
   fi
 done
+
+# An owner that accepted its stop request but never exits is replaced. Every
+# proof must hold: its own token in its stop file, and a process that runs from
+# the staging directory named after that token. Anything else is left alone.
+stuck_token=cccccccccccccccccccccccccccccccc
+other_token=dddddddddddddddddddddddddddddddd
+for stuck_case in accepted unasked other-token other-process; do
+  rm -rf "$poll_cache"
+  mkdir -p "$poll_state"
+  stuck_name=$stuck_token
+  stuck_answer=$stuck_token
+  case $stuck_case in
+    unasked) stuck_answer= ;;
+    other-token) stuck_answer=$other_token ;;
+    other-process) stuck_name=$other_token ;;
+  esac
+  stuck_dir="$tmp/ettun-bootstrap.$stuck_name"
+  mkdir -p "$stuck_dir"
+  printf '%s\n' 'trap "" HUP INT TERM' 'tail -f /dev/null &' \
+    'printf "%s\n" "$!" >"$0.child"' 'wait' >"$stuck_dir/s"
+  /bin/sh "$stuck_dir/s" &
+  stuck_pid=$!
+  _wait_for_file "$stuck_dir/s.child" || _fail "stuck owner ($stuck_case): starts"
+  read -r stuck_child <"$stuck_dir/s.child"
+  printf '%s - %s 0 49998 - 0 0 0 0\n' "$stuck_token" "$stuck_pid" \
+    >"$poll_state/owner"
+  : >"$poll_state/stop"
+  [[ -z $stuck_answer ]] || printf '%s\n' "$stuck_answer" >"$poll_state/stop"
+  : >"$poll_sleep_log"
+  poll_output=$(PATH="$poll_bin:$test_system_path" HOME="$tmp" \
+    XDG_CACHE_HOME="$poll_cache" ETTUN_TEST_SLEEP_LOG="$poll_sleep_log" \
+    sh -c "$poll_command" 2>&1) || true
+  if [[ $stuck_case == accepted ]]; then
+    _assert_not_contains "stuck owner: is replaced once it accepted its stop" \
+      "stale-owner" "$poll_output"
+    if _wait_for_processes_stopped "$stuck_pid" "$stuck_child"; then
+      _pass "stuck owner: stops with its relays"
+    else
+      _fail "stuck owner: stops with its relays"
+    fi
+  else
+    _assert_contains "stuck owner ($stuck_case): is not replaced" \
+      "ETTUN_FATAL:$poll_token:73:stale-owner" "$poll_output"
+    if kill -0 "$stuck_pid" 2>/dev/null && kill -0 "$stuck_child" 2>/dev/null &&
+      [[ -e "$poll_state/owner" ]]; then
+      _pass "stuck owner ($stuck_case): keeps its processes and state"
+    else
+      _fail "stuck owner ($stuck_case): keeps its processes and state"
+    fi
+  fi
+  kill -KILL "$stuck_pid" "$stuck_child" 2>/dev/null || true
+  _reap "$stuck_pid" "stuck owner ($stuck_case)" 2>/dev/null || true
+  rm -rf "$stuck_dir"
+done
+
+# Bash 5.1 can lose a child when a wake interrupts wait, and then blocks for
+# ever on it. The race itself is too rare for a test, so pin the rule that
+# avoids it: after a wake, reap waits only for a child that still exists. A stub
+# wait records each call.
+reap_functions=$(sed -n \
+  -e '/^child_exists() {$/,/^}$/p' -e '/^reap() {$/,/^}$/p' <<<"$poll_command")
+_reap_probe() {
+  sh -c "$reap_functions"'
+    ettun_woken=0
+    ettun_wake_seen=$1
+    case $2 in
+      gone) probe_pid=$(sh -c "echo \$\$") ;;
+      foreign) probe_pid=$PPID ;;
+      running) tail -f /dev/null & probe_pid=$! ;;
+    esac
+    wait() { printf "waited "; return 9; }
+    reap "$probe_pid"
+    printf "%s\n" "$reap_status"
+    [ "$2" != running ] || kill "$probe_pid"
+  ' _ "$1" "$2" 2>&1
+}
+_assert_eq "reap: is exact before any wake" "waited 9" "$(_reap_probe 0 gone)"
+_assert_eq "reap: never waits for a child lost to a wake" 0 "$(_reap_probe 1 gone)"
+_assert_eq "reap: never waits for a recycled PID" 0 "$(_reap_probe 1 foreign)"
+_assert_eq "reap: still waits for a live child after a wake" "waited 9" \
+  "$(_reap_probe 1 running)"
 rm -rf "$poll_cache"
 # A host whose sleep rejects fractions must still run the whole supervisor
 # lifecycle, on 1 s polls and without retrying a fraction after the probe.
@@ -3573,6 +3656,8 @@ if command -v flock >/dev/null 2>&1; then
       tail -n 20 "$tmp/drain.stderr" >&2 || true
     fi
     _assert_exit "remote drain ($drain_relay): ends as an attached stop" 0 "$drain_exit"
+    _assert_eq "remote drain ($drain_relay): prints nothing on a clean stop" \
+      "" "$(cat "$tmp/drain.stderr")"
     if [[ ! -e $drain_state ]]; then
       _pass "remote drain ($drain_relay): removes owned state"
     else

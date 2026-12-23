@@ -21,7 +21,7 @@ ETTUN_TEST_LSOF_EXIT=1 ETTUN_TEST_TRANSPORT="$bin/test-transport" \
 unset ETTUN_TEST_TRANSPORT
 commands=$(cat "$log")
 
-_assert_exit "custom transport: succeeds" 0 "$run_exit"
+_assert_exit "custom transport: succeeds" "$UNATTACHED_EXIT" "$run_exit"
 _assert_contains "custom transport: receives via host first" $'transport\n<relay.example>' "$commands"
 _assert_contains "custom transport: receives the complete ET tunnel spec second" \
   $'<relay.example>\n<5901:' "$commands"
@@ -44,7 +44,7 @@ ETTUN_TEST_LSOF_EXIT=1 ETTUN_TEST_TRANSPORT="$bin/v2-transport" \
   --reverse 22023 127.0.0.1 22
 unset ETTUN_TEST_TRANSPORT
 commands=$(cat "$log")
-_assert_exit "v2 adapter: mixed routes succeed" 0 "$run_exit"
+_assert_exit "v2 adapter: mixed routes succeed" "$UNATTACHED_EXIT" "$run_exit"
 _assert_contains "v2 adapter: capability is checked before connect" \
   'capability-query' "$commands"
 _assert_contains "v2 adapter: selects the versioned operation" \
@@ -66,7 +66,7 @@ ETTUN_TEST_LSOF_EXIT=1 ETTUN_TEST_ET="$bin/et" \
 unset ETTUN_TEST_TRANSPORT ETTUN_TEST_ET
 commands=$(cat "$log")
 _assert_exit "transport example: succeeds through the public adapter contract" \
-  0 "$run_exit"
+  "$UNATTACHED_EXIT" "$run_exit"
 _assert_contains "transport example: invokes the selected ET executable" \
   $'et\n<--no-terminal>\n<--no-persist>\n<--keepalive>\n<5>\n<--terminal-path>\n<env NO_TMUX=1 etterminal>\n<--tunnel>\n<5903:' \
   "$commands"
@@ -83,7 +83,7 @@ ETTUN_TEST_LSOF_EXIT=1 ETTUN_TEST_ET="$bin/et" \
   --reverse 22024 127.0.0.1 22
 unset ETTUN_TEST_TRANSPORT ETTUN_TEST_ET
 commands=$(cat "$log")
-_assert_exit "transport example: supports a mixed route" 0 "$run_exit"
+_assert_exit "transport example: supports a mixed route" "$UNATTACHED_EXIT" "$run_exit"
 _assert_contains "transport example: forwards the reverse mapping" \
   $'<--reversetunnel>\n<127.0.0.1:' "$commands"
 
@@ -133,7 +133,7 @@ ETTUN_TEST_LSOF_EXIT=1 ETTUN_TEST_TRANSPORT="$bin/test-transport" \
   _run_ettun __ettun_transport_worker 5902 desktop.internal 5900
 unset ETTUN_TEST_TRANSPORT
 commands=$(cat "$log")
-_assert_exit "custom transport: a worker-like VIA remains usable" 0 "$run_exit"
+_assert_exit "custom transport: a worker-like VIA remains usable" "$UNATTACHED_EXIT" "$run_exit"
 _assert_contains "custom transport: passes a worker-like VIA unchanged" \
   $'transport\n<__ettun_transport_worker>' "$commands"
 
