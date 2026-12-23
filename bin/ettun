@@ -1379,8 +1379,10 @@ publish_owner() {
 # Tear children down before removing the owner record. Token comparison prevents
 # an old exiting supervisor from deleting state already adopted by a successor.
 cleanup() {
-  trap - EXIT HUP INT TERM
-  trap '' USR1
+  # A closed terminal and a stop can both signal. The second one must not end
+  # this halfway, with one listener stopped and the others still running.
+  trap '' HUP INT TERM USR1
+  trap - EXIT
   for cleanup_pid in \$control_pid \$stop_pid \$relay_pid \$reverse_pid; do
     child_exists "\$cleanup_pid" || continue
     kill_tree "\$cleanup_pid"
@@ -1412,9 +1414,9 @@ cleanup() {
 # Listener launch has small windows where a child exists but its PID is not yet
 # published. Defer signals across those windows, publish, then replay the signal.
 install_remote_signal_traps() {
-  trap 'exit 129' HUP
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  trap 'trap "" HUP INT TERM; exit 129' HUP
+  trap 'trap "" HUP INT TERM; exit 130' INT
+  trap 'trap "" HUP INT TERM; exit 143' TERM
 }
 defer_remote_signals() {
   trap 'pending_remote_signal=129' HUP
