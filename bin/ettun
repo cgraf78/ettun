@@ -39,6 +39,10 @@ UNATTACHED_STATUS=69
 REFUSED_STATUS=78
 RESTART_MAX_DELAY=30
 RESTART_STABLE_SECONDS=60
+# How long one second of a restart delay takes. ETTUN_INTERNAL_RESTART_DELAY is
+# an undocumented test hook: "short" is for cases about what follows a wait.
+RESTART_DELAY_SECOND=1
+[[ ${ETTUN_INTERNAL_RESTART_DELAY:-} != short ]] || RESTART_DELAY_SECOND=0.05
 # Nobody watches a restart, so end one that hangs and try again. A first start
 # has no such limit, because it can be waiting for the user to log in.
 # ETTUN_INTERNAL_RESTART_ATTACH_SECONDS is an undocumented test hook.
@@ -2252,9 +2256,9 @@ wait_to_restart() {
   # Short slices: a stop ends the wait at once, but without builtin naps the
   # interrupted sleep can outlive this process by one slice.
   for ((left = restart_delay; left > 0; left--)); do
-    nap 1
+    nap "$RESTART_DELAY_SECOND"
   done
-  nap "0.$((RANDOM % 9 + 1))"
+  [[ $RESTART_DELAY_SECOND != 1 ]] || nap "0.$((RANDOM % 9 + 1))"
   # The other launch can have started during the wait. It may still be
   # connecting, and another session here would stop it.
   exit_if_replaced
