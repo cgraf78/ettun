@@ -29,7 +29,9 @@ load measurements.
   adapter. The Ctrl-C at a credential prompt and the second Ctrl-C during a
   graceful stop run in both nap modes, the latter with the exec recorder;
   the gate Ctrl-Z cases force the `sleep` fallback, since only an external
-  sleep can be stopped there.
+  sleep can be stopped there. Where a Bash before 5.1 exists (`/bin/bash` on
+  macOS, or the one that `ETTUN_TEST_OLD_BASH` names), the second Ctrl-C and a
+  plain one-Ctrl-C stop also run with it.
 - `ettun-restart-test` covers session restarts with a scripted transport that
   completes the real control handshake: a server that goes away and returns, a
   first session that ends before it is ready, with and without a reason reported

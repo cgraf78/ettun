@@ -142,7 +142,7 @@ nap_among_children() {
 }
 
 # Discard the timer of a timed `read` that a trap abandoned. A trap that exits
-# from inside `read -t` (a nap, or stop_transport's control reads) leaves that
+# from inside `read -t` (a nap, or end_transport's control reads) leaves that
 # read's timeout armed: Bash 5.1 keeps its SIGALRM pending, and later Bashes
 # keep a deadline they check between commands. When it expires during the
 # EXIT trap, Bash jumps back into the abandoned read's stack frame and aborts
@@ -751,7 +751,7 @@ control_port_in_use() {
 # if a socket claims 127.0.0.1 between ettun's probe and ET's bind, ET still
 # listens on ::1 where localhost includes it. Trying both keeps that tunnel
 # usable. Any local process able to bind the port could already impersonate
-# the 127.0.0.1 listener, so ::1 adds no exposure. stop_transport calls this
+# the 127.0.0.1 listener, so ::1 adds no exposure. end_transport calls this
 # from a signal trap, where a bare `return` would report the status of the
 # command the trap interrupted, so no bare `return` is used here.
 open_control_stream() {
@@ -1851,6 +1851,9 @@ build_remote_command() {
 transport_pid=""
 control_helper_pid=""
 control_helper_job=""
+# The child that ends the transport on Bash before 5.1; see stop_transport.
+stopper_pid=""
+stopper_job=""
 stdout_pid=""
 stderr_pid=""
 signal_status=0
@@ -1932,19 +1935,35 @@ job_for_pid() {
   done <<<"$listing"
 }
 
-stop_control_helper_now() {
-  local helper_pid="$control_helper_pid"
+# Kill and reap this shell's background job PID, whose jobspec is JOB.
+kill_job_now() {
+  # The jobspec can be empty only between launch and jobspec capture.
+  kill -KILL "${2:-$1}" 2>/dev/null || true
+  wait "$1" 2>/dev/null || true
+}
 
-  [[ -n "$helper_pid" ]] || return
-  if [[ -n "$control_helper_job" ]]; then
-    kill -KILL "$control_helper_job" 2>/dev/null || true
-  else
-    # This fallback is used only between launch and jobspec capture.
-    kill -KILL "$helper_pid" 2>/dev/null || true
-  fi
-  wait "$helper_pid" 2>/dev/null || true
+stop_control_helper_now() {
+  [[ -n "$control_helper_pid" ]] || return
+  kill_job_now "$control_helper_pid" "$control_helper_job"
   control_helper_pid=""
   control_helper_job=""
+}
+
+# Wait for the child that stop_transport starts on an older Bash, if there is
+# one. After this the transport is gone, as it is on a newer Bash when the signal
+# trap returns. Another signal interrupts the wait and enters force_stop.
+finish_stop() {
+  [[ -n "$stopper_pid" ]] || return 0
+  wait "$stopper_pid" 2>/dev/null || true
+  stopper_pid=""
+  stopper_job=""
+}
+
+kill_stopper_now() {
+  [[ -n "$stopper_pid" ]] || return 0
+  kill_job_now "$stopper_pid" "$stopper_job"
+  stopper_pid=""
+  stopper_job=""
 }
 
 # Wait for the control helper to end by itself once its transport has exited.
@@ -1990,7 +2009,7 @@ force_stop() {
   local status="$1"
 
   trap '' HUP INT TERM
-  # This trap can interrupt one of stop_transport's timed reads, and it exits.
+  # This trap can interrupt one of end_transport's timed reads, and it exits.
   # Those control reads run with an `IFS=` prefix, which stays in effect for
   # a trap run inside them; kill_transport_tree's field splitting then found
   # no children and left the adapter running. Restore the default first.
@@ -1999,6 +2018,7 @@ force_stop() {
   if ((signal_status != 0)); then
     status="$signal_status"
   fi
+  kill_stopper_now
   if [[ -n "$transport_pid" ]]; then
     kill_transport_tree "$transport_pid"
   fi
@@ -2011,9 +2031,7 @@ force_stop() {
 # Invoked by the signal traps installed below.
 # shellcheck disable=SC2329
 stop_transport() {
-  local status="$1" wait_count=0 stop_connected=0 stop_deadline=0 hint_at
-  local stop_started=$SECONDS giveup_at
-  local control_role stop_marker stopped_marker stop_reply
+  local status="$1"
 
   # Signal traps are reentrant. Once graceful shutdown starts, another Ctrl-C
   # means the user prefers immediate local cleanup over waiting for ET recovery.
@@ -2035,6 +2053,31 @@ stop_transport() {
   [[ -d "$runtime_dir" ]] || mkdir -m 700 "$runtime_dir" 2>/dev/null || true
   : >"$runtime_dir/control.stop"
 
+  # Before Bash 5.1 a SIGINT that arrives during its own trap does not run the
+  # trap again (up to 4.2, that holds for every signal). A graceful stop inside
+  # the trap would never act on a second Ctrl-C, so a child does the work there:
+  # the trap returns, and run_transport waits in finish_stop, where a second
+  # signal takes effect.
+  if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
+    end_transport
+    return
+  fi
+  (
+    # This is a background job, so with `stty tostop` its hint would stop it.
+    trap '' HUP INT TERM TTOU
+    end_transport
+  ) &
+  stopper_pid=$!
+  job_for_pid "$stopper_pid"
+  stopper_job=$job_spec
+}
+
+# End the transport and its remote side, and return once the transport is gone.
+end_transport() {
+  local wait_count=0 stop_connected=0 stop_deadline=0 hint_at
+  local stop_started=$SECONDS giveup_at
+  local control_role stop_marker stopped_marker stop_reply
+
   if ((control_attached == 1)) || [[ -e "$runtime_dir/control.attached" ]]; then
     # After attachment, closing the held control stream is the stop request. Keep
     # a stopped transport group runnable so ET can deliver EOF and the remote
@@ -2047,7 +2090,8 @@ stop_transport() {
     # can interrupt these naps.
     hint_at=$((SECONDS + 5))
     zombie_check_cs=0
-    while transport_is_running 10; do
+    # In stop_transport's child, $$ is the launcher: do not outlive it.
+    while transport_is_running 10 && kill -0 "$$" 2>/dev/null; do
       # A signal can arrive while Bash is handling a stopped transport job.
       # Let the transport consume the control EOF before waiting for its exit.
       kill -CONT -- "-$transport_pid" 2>/dev/null || true
@@ -2125,6 +2169,7 @@ cleanup_local() {
   if [[ -n "$runtime_dir" ]]; then
     : >"$runtime_dir/control.stop" 2>/dev/null || true
   fi
+  kill_stopper_now
   if [[ -n "$transport_pid" ]]; then
     kill_transport_tree "$transport_pid"
     wait "$transport_pid" 2>/dev/null || true
@@ -2601,6 +2646,8 @@ run_transport() {
   if ((pending_signal != 0 && signal_status == 0)); then
     stop_transport "$pending_signal"
   fi
+  # Never hand the terminal to a transport that is being stopped.
+  finish_stop
 
   if ((use_terminal_handoff == 1 && transport_reaped == 0)); then
     # fg simultaneously transfers the terminal and waits for job state. On
@@ -2670,11 +2717,12 @@ run_transport() {
         transport_reaped=1
         break
       fi
-      # Not a nap: the stop traps are installed here, and stop_transport naps.
+      # Not a nap: the stop traps are installed here, and end_transport naps.
       # A trap that runs `read -t` while an outer `read -t` waits can cancel
       # the outer read's timeout, leaving that read blocked on a FIFO nothing
       # writes. Waiting on a background sleep has no such interaction.
       launcher_sleep 0.1
+      finish_stop
     done
   fi
 
@@ -2718,6 +2766,7 @@ run_transport() {
       fi
     done
     if ((signal_status != 0)); then
+      finish_stop
       # macOS Bash can run the Ctrl-C trap and return from wait before recording
       # the child's death. Re-wait to consume that status and prevent a zombie;
       # the user-visible status remains the signal_status captured by the trap.

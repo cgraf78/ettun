@@ -1721,8 +1721,26 @@ _assert_exit "interactive handoff: late transport Ctrl-C returns status 130" \
 # Run with builtin naps and with the sleep fallback: the second Ctrl-C lands
 # while the first one's graceful stop waits, which is a builtin read in one
 # mode and a background sleep in the other.
-for nap_mode in "${nap_modes[@]}"; do
+# Before Bash 5.1 the second Ctrl-C cannot interrupt the first one's trap, so
+# ettun stops in a different way there. The macOS system Bash, 3.2, covers that
+# in CI: the forced stop, and a plain stop in which ET exits by itself.
+# ETTUN_TEST_OLD_BASH names another Bash before 5.1 for a local run.
+force_stop_cases=("${nap_modes[@]}")
+old_bash="${ETTUN_TEST_OLD_BASH:-/bin/bash}"
+if "$old_bash" -c '((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 501))' 2>/dev/null; then
+  force_stop_cases+=(old old-graceful)
+else
+  printf '  SKIP: graceful stop: no Bash before 5.1 at %s\n' "$old_bash"
+fi
+for nap_mode in "${force_stop_cases[@]}"; do
   _nap_mode "$nap_mode"
+  force_stop_bash="$BASH"
+  force_stop_linger=1
+  if [[ $nap_mode == old* ]]; then
+    force_stop_bash="$old_bash"
+    nap_label=" [Bash $("$old_bash" -c 'printf %s "$BASH_VERSION"')]"
+    [[ $nap_mode == old ]] || force_stop_linger=0
+  fi
   force_stop_transport_pid="$tmp/force-stop-transport-$nap_mode.pid"
   force_stop_auth_result="$tmp/force-stop-auth-$nap_mode.result"
   force_stop_control_token="$tmp/force-stop-control-$nap_mode.token"
@@ -1751,9 +1769,9 @@ for nap_mode in "${nap_modes[@]}"; do
     ETTUN_TEST_CONTROL_HELD="$force_stop_control_held" \
     ETTUN_TEST_CONTROL_RESUMED="$force_stop_control_resumed" \
     ETTUN_TEST_CONTROL_READY="$force_stop_control_ready" \
-    ETTUN_TEST_LINGER_AFTER_EOF=1 \
+    ETTUN_TEST_LINGER_AFTER_EOF="$force_stop_linger" \
     ETTUN_TRANSPORT="$bin/interactive-attached-transport" \
-    "$test_python" - "$BASH" "$SCRIPT" "$force_stop_transport_pid" \
+    "$test_python" - "$force_stop_bash" "$SCRIPT" "$force_stop_transport_pid" \
     "$force_stop_auth_result" "$force_stop_control_held" \
     "$force_stop_control_eof" <<'PY' || force_stop_exit=$?
 import fcntl
@@ -1768,6 +1786,8 @@ import time
 
 bash, script, transport_pid_file, auth_result, held_file, eof_file = sys.argv[1:]
 wait_seconds = float(os.environ.get("ETTUN_TEST_WAIT_SECONDS", "20"))
+# Without a lingering transport, one Ctrl-C has to be enough.
+linger = os.environ["ETTUN_TEST_LINGER_AFTER_EOF"] == "1"
 
 master, slave = pty.openpty()
 child = os.fork()
@@ -1778,7 +1798,8 @@ if child == 0:
         os.dup2(slave, fd)
     os.close(master)
     os.close(slave)
-    os.execv(bash, ["bash", script, "gateway.example", "10457", "service.internal", "443"])
+    # A full argv[0] also makes $BASH, which runs ettun's worker, this Bash.
+    os.execv(bash, [bash, script, "gateway.example", "10457", "service.internal", "443"])
 
 with open(os.environ["ETTUN_TEST_LAUNCHER_PID_FILE"], "w", encoding="utf-8") as pid_output:
     pid_output.write(f"{child}\n")
@@ -1819,7 +1840,7 @@ try:
             record.write("PHASE stop\n")
         os.write(master, b"\x03")
         first_sent = True
-    if first_sent and wait_for(lambda: os.path.exists(eof_file)):
+    if linger and first_sent and wait_for(lambda: os.path.exists(eof_file)):
         # The graceful wait has begun and the transport is lingering. Sample
         # the terminal's foreground group across several of its pauses.
         launcher_kept_terminal = True
@@ -1833,7 +1854,7 @@ try:
             drain(0.01)
         os.write(master, b"\x03")
         second_sent = True
-    if second_sent:
+    if second_sent or (first_sent and not linger):
         exit_deadline = time.monotonic() + wait_seconds
         while time.monotonic() < exit_deadline:
             waited, candidate = os.waitpid(child, os.WNOHANG)
@@ -1885,8 +1906,9 @@ except FileNotFoundError:
     pass
 success = (
     authenticated
-    and second_sent
-    and launcher_kept_terminal
+    and first_sent
+    and second_sent == linger
+    and (launcher_kept_terminal or not linger)
     and exit_code == 130
     and adapter_gone
 )
@@ -1899,18 +1921,28 @@ if not success:
     sys.stderr.buffer.write(output)
 sys.exit(0 if success else 1)
 PY
-  _assert_exit "graceful stop$nap_label: a second Ctrl-C forces exit while ET lingers" \
-    0 "$force_stop_exit"
-  if compgen -G "$force_stop_runtime_root/ettun.*" >/dev/null; then
-    _fail "graceful stop$nap_label: a forced stop removes the runtime directory"
+  if ((force_stop_linger == 1)); then
+    _assert_exit "graceful stop$nap_label: a second Ctrl-C forces exit while ET lingers" \
+      0 "$force_stop_exit"
   else
-    _pass "graceful stop$nap_label: a forced stop removes the runtime directory"
+    _assert_exit "graceful stop$nap_label: one Ctrl-C ends the tunnel when ET exits" \
+      0 "$force_stop_exit"
+    if [[ -e "$force_stop_control_eof" ]]; then
+      _pass "graceful stop$nap_label: the transport sees the control stream close"
+    else
+      _fail "graceful stop$nap_label: the transport sees the control stream close"
+    fi
+  fi
+  if compgen -G "$force_stop_runtime_root/ettun.*" >/dev/null; then
+    _fail "graceful stop$nap_label: a stop removes the runtime directory"
+  else
+    _pass "graceful stop$nap_label: a stop removes the runtime directory"
   fi
   # With builtin naps, neither the worker's gate nor the helper's polls launch
   # sleep. The launcher's own job-control pauses keep launcher_sleep (a
   # re-foreground after a stop is timing-dependent), so only its children are
   # excused, by parent PID, and only until the first Ctrl-C: from then on the
-  # launcher waits in stop_transport's naps, which the second Ctrl-C
+  # launcher waits in end_transport's naps, which the second Ctrl-C
   # interrupts. This case runs ettun with the suite's own Bash.
   if [[ $nap_mode == builtin ]] && ((BASH_VERSINFO[0] >= 5)); then
     _assert_eq "graceful stop: the recorder sees ettun's own launches" 1 \
