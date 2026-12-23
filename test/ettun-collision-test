@@ -691,7 +691,9 @@ fi
 int_bashes=("$BASH")
 old_bash="${ETTUN_TEST_OLD_BASH:-/bin/bash}"
 if "$old_bash" -c '((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 501))' 2>/dev/null; then
-  int_bashes+=("$old_bash")
+  # The suite can run under that same Bash, and each version gets one pass.
+  [[ $("$old_bash" -c 'printf %s "$BASH_VERSION"') == "$BASH_VERSION" ]] ||
+    int_bashes+=("$old_bash")
 else
   printf '  SKIP: second INT: no Bash before 5.1 at %s\n' "$old_bash"
 fi
@@ -731,6 +733,7 @@ os.execv(sys.argv[1], sys.argv[1:])' \
       </dev/null >"$int_dir/stdout" 2>"$int_dir/stderr" &
     int_tunnel_pid=$!
     int_transport_pid=
+    int_start=
     if _wait_for_file "$int_dir/transport.pid" &&
       _wait_for_marker "${int_attached:-$int_dir/ready}"; then
       read -r int_transport_pid <"$int_dir/transport.pid"
@@ -739,6 +742,7 @@ os.execv(sys.argv[1], sys.argv[1:])' \
         _fail "$int_label: the first INT starts a graceful stop"
         kill -KILL "$int_tunnel_pid" 2>/dev/null || true
       elif [[ $int_case != single ]]; then
+        int_start=$(_now)
         kill -INT "$int_tunnel_pid"
       fi
     else
@@ -748,6 +752,17 @@ os.execv(sys.argv[1], sys.argv[1:])' \
     int_exit=0
     _reap "$int_tunnel_pid" "$int_label: launcher" "$int_dir/stderr" || int_exit=$?
     _assert_exit "$int_label: ends with the INT status" 130 "$int_exit"
+    if [[ -n $int_start ]]; then
+      int_seconds=$(awk -v start="$int_start" -v end="$(_now)" \
+        'BEGIN { printf "%.2f", end - start }')
+      # Unanswered, one INT alone also ends ettun: it waits 15 s for the reply
+      # and then retries for a while. Those bounds do not scale, nor does this.
+      if _seconds_below "$int_seconds" 15; then
+        _pass "$int_label: the second INT forces the stop"
+      else
+        _fail "$int_label: the second INT forces the stop (took ${int_seconds}s)"
+      fi
+    fi
     if [[ -n $int_transport_pid ]] &&
       _wait_for_processes_stopped "$int_transport_pid"; then
       _pass "$int_label: ends the transport"
