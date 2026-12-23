@@ -581,6 +581,9 @@ for restart_case in unmarked wiped; do
   else
     _fail "cleaned temporary files ($restart_case): still restarts"
   fi
+  _assert_contains "cleaned temporary files ($restart_case): still knows that it was ready" \
+    "the session on gateway.example ended; restarting" \
+    "$(cat "$restart_dir/stderr")"
   kill -TERM "$restart_pid"
   _finish_sessions "cleaned temporary files ($restart_case)"
   _assert_exit "cleaned temporary files ($restart_case): stops on request" \

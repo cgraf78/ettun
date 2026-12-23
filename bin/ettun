@@ -1921,6 +1921,34 @@ stop_control_helper_now() {
   control_helper_job=""
 }
 
+# Wait for the control helper to end by itself once its transport has exited.
+# Loopback normally accepts or refuses at once, but a listener whose accept
+# queue is full drops the SYN, and so does macOS for a socket bound without
+# listening. Bash cannot bound a /dev/tcp connect, so the helper would then hold
+# the launcher for the system connect timeout, over a minute, before it could
+# report the failure or retry. USR1, which the helper catches, fails such a
+# connect without ending the helper, so it still saves the session's last report
+# and returns its own status. One signal could land just before the connect
+# starts, so repeat it.
+finish_control_helper() {
+  local pause=0.02 slow_after=$((SECONDS + 2))
+
+  # Ask the job table, not kill -0: a helper that died long ago can have left
+  # its PID to an unrelated process.
+  while [[ $'\n'$(jobs -rp)$'\n' == *$'\n'"$control_helper_pid"$'\n'* ]]; do
+    kill -USR1 "$control_helper_pid" 2>/dev/null || true
+    # A stuck connect fails on the first signal it gets. A helper still here
+    # after that waits for something no signal can hurry, perhaps for as long as
+    # the session runs, so stop spending CPU on it.
+    ((SECONDS < slow_after)) || pause=0.25
+    # Not nap: in Bash 5.1 a timed read can miss its own timeout when a child
+    # exits just as it expires, and then it never returns. The helper exits
+    # during this wait every time, so that did happen here, about once in two
+    # thousand waits.
+    launcher_sleep "$pause"
+  done
+}
+
 # Pause the launcher while monitor mode is on. A synchronous command becomes
 # the terminal's foreground process group under `set -m`, so a plain `sleep`
 # would receive the user's (or fwdports') Ctrl-C instead of the launcher's
@@ -2245,6 +2273,8 @@ control_handoff_helper() {
   local connect_seen=0 connect_nap=0.25 connect_nap_cs=0
 
   trap '' HUP INT TERM
+  # Caught, not ignored: see finish_control_helper.
+  trap ':' USR1
   ettun_role=helper
   zombie_check_cs=0
 
@@ -2521,8 +2551,12 @@ run_transport() {
   fi
 
   if ((transport_reaped == 0)); then
+    # The helper starts with USR1 ignored: one sent before it sets its own trap
+    # would kill it, and Bash would report that on the user's terminal.
+    trap '' USR1
     control_handoff_helper "$$" "$use_terminal_handoff" &
     control_helper_pid=$!
+    trap - USR1
     job_for_pid "$control_helper_pid"
     control_helper_job=$job_spec
     if [[ -z "$control_helper_job" ]]; then
@@ -2682,6 +2716,7 @@ run_transport() {
     if ((signal_status != 0)); then
       stop_control_helper_now
     else
+      finish_control_helper
       # The helper's own word outlives the marker file, which a cleaner of old
       # temporary files can remove during a long session.
       wait "$control_helper_pid" 2>/dev/null || helper_status=$?

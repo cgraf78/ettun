@@ -45,7 +45,8 @@ load measurements.
   attachment and stop flows, stale-owner recovery, local/reverse relay
   cleanup, fixed reverse listener failures, coordinated local/remote port
   separation, local port probing, and recovery when a local port is lost
-  before the transport binds it. Its bind-probe cases use real loopback
+  before the transport binds it, also when connects to that port get no
+  answer. Its bind-probe cases use real loopback
   listeners and TIME-WAIT sockets and compare ettun's answer with an actual
   bind on the host. They run once with perl when it is installed and once on a
   PATH that mirrors the system directories without perl, so the python3
