@@ -37,6 +37,20 @@ REMOTE_COMMAND_MAX_BYTES=3072
 UNATTACHED_STATUS=69
 # EX_CONFIG: a launch gate refused. Repeating it cannot help.
 REFUSED_STATUS=78
+# What OpenSSH prints when it cannot connect, directly or through a jump host,
+# and what ET prints when its own port does not answer.
+NETWORK_FAILURES='^ssh: connect to host |^ssh: Could not resolve hostname '
+NETWORK_FAILURES+='|^Connection timed out during banner exchange'
+NETWORK_FAILURES+='|^kex_exchange_identification: '
+NETWORK_FAILURES+='|^channel [0-9]+: open failed: connect failed: '
+NETWORK_FAILURES+='|^Could not reach the ET server'
+# What OpenSSH prints when a server or jump host was reached and said no.
+REFUSALS='Permission denied|Too many authentication failures'
+REFUSALS+='|Host key verification failed|Unable to negotiate with '
+REFUSALS+='|open failed: administratively prohibited'
+# A server may refuse logins while it boots, but a login that needs a person
+# never works unattended, and an SSH agent may ask for approval on each try.
+FIRST_LOGIN_TRIES=3
 RESTART_MAX_DELAY=30
 RESTART_STABLE_SECONDS=60
 # How long one second of a restart delay takes. ETTUN_INTERNAL_RESTART_DELAY is
@@ -391,8 +405,9 @@ authenticated an adapter's capabilities may set
 ETTUN_TRANSPORT_SINGLE_INVOCATION_V1=1 to disable adapter reinvocation.
 Setting ETTUN_SESSION_RESTART_V1 to the absolute path of a status record in a
 private directory restarts a session that ends after it was ready, for example
-because the ET server rebooted. The transport of every restart runs with
-ETTUN_UNATTENDED=1 and must not prompt.
+because the ET server rebooted, and with stock ET also a first one that could
+not reach VIA. The transport of every restart runs with ETTUN_UNATTENDED=1 and
+must not prompt.
 
 Provider contract: remote-port-slot-v1
 Provider contract: session-restart-v1
@@ -1865,7 +1880,10 @@ runtime_dir=""
 control_attached=0
 session_attached=0
 startup_retry=0
+unreachable=0
 silent_sessions=0
+login_seen=0
+failed_logins=0
 fatal_status=""
 fatal_reason=""
 restart_record=""
@@ -2255,15 +2273,18 @@ owns_tunnel() {
   [[ -z "$owner" || "$owner" == "$tunnel_nonce" ]]
 }
 
-# Restarts begin only once a login worked, so a wrong host or a failed first
-# login still ends the launch at once. Until a session was ready, silent ones
-# count: a server without a tool that the bootstrap needs cannot say so to an ET
-# 7.0 client. One try with each port set rules out a busy control port. A server
-# that reports a missing tool fails every time.
+# Restarts begin only once a login worked or the network kept the first one from
+# starting, so a refused first login still ends the launch at once. Until a
+# session was ready, silent ones count: a server without a tool that the
+# bootstrap needs cannot say so to an ET 7.0 client. One try with each port set
+# rules out a busy control port. A server that reports a missing tool fails
+# every time. After a start without a network, the first login runs unattended,
+# so it gets few tries.
 can_restart() {
   [[ -n "$restart_record" ]] || return 1
   ((ever_attached == 0)) || return 0
-  ((startup_retry == 1 && silent_sessions < MAX_RELAY_ATTEMPTS)) &&
+  ((startup_retry == 1 && silent_sessions < MAX_RELAY_ATTEMPTS &&
+  failed_logins < FIRST_LOGIN_TRIES)) &&
     [[ "$fatal_status" != 127 ]]
 }
 
@@ -2275,8 +2296,25 @@ login_worked() {
       [[ -e "$runtime_dir/control.connected" ]]; }
 }
 
-# Say what the remote supervisor reported about a session that never got ready.
+# Whether the network kept stock ET or its SSH bootstrap from reaching the
+# server, as on a laptop that starts its tunnels before it is online. Both exit
+# with the same status for this as for a refused login, so only their messages
+# tell. A refusal wins: behind a jump host, it comes with messages that look like
+# a lost connection. An unknown message is no proof.
+network_failed() {
+  local -a logs=("$runtime_dir/stdout" "$runtime_dir/stderr")
+
+  [[ -z "$transport_path" ]] && ((transport_status != 0)) || return 1
+  ! LC_ALL=C grep -Eqs "$REFUSALS" "${logs[@]}" &&
+    LC_ALL=C grep -Eqs "$NETWORK_FAILURES" "${logs[@]}"
+}
+
+# Say why a session never got ready, as far as anybody reported it.
 startup_failure() {
+  if ((unreachable == 1)); then
+    printf '%s could not be reached' "$via_host"
+    return
+  fi
   case "$fatal_reason" in
     '') printf '%s did not say why' "$via_host" ;;
     stale-owner)
@@ -3202,8 +3240,17 @@ port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
       restart_delay=0
     fi
   fi
-  if login_worked; then
+  unreachable=0
+  if network_failed; then
+    unreachable=1
     startup_retry=1
+    failed_logins=0
+  elif login_worked; then
+    login_seen=1
+    startup_retry=1
+    failed_logins=0
+  elif ((login_seen == 0)); then
+    failed_logins=$((failed_logins + 1))
   fi
   if ((transport_status == 0 && collision_seen == 0)) &&
     [[ -z "$fatal_status" && ! -e "$runtime_dir/control.answered" ]]; then
@@ -3242,6 +3289,12 @@ port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
       exit "$UNATTACHED_STATUS"
     fi
     if ((transport_status == 0 || session_attached == 1)); then
+      exit "$transport_status"
+    fi
+    if ((startup_retry == 1 && failed_logins >= FIRST_LOGIN_TRIES)) &&
+      ((transport_status != REFUSED_STATUS)) && [[ -n "$restart_record" ]]; then
+      printf 'ettun: %s unattended logins to %s failed; start the tunnel again to log in\n' \
+        "$FIRST_LOGIN_TRIES" "$via_host" >&2
       exit "$transport_status"
     fi
     # The probes above only narrow a race: a socket can claim a local port

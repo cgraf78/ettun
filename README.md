@@ -211,14 +211,30 @@ exits, usually with status 0. By default ettun then ends too.
 
 With `ETTUN_SESSION_RESTART_V1` set, ettun starts a new session instead, with
 the same local port and the next of its five sets of remote ports. It also does
-so when the first session logged in but ended before the tunnel was ready. A
-wrong host or a failed first login still ends ettun at once, and so does a
-server that reports a missing tool. Before a first session was ready, ettun also
-gives up after five sessions in which the server did not answer at all. It waits 1 second before the first restart and
-doubles the wait up to 30 seconds, plus up to a second of jitter. A session
-that ran for a minute, including its login, resets the wait. A restart that is
-not ready after about two minutes is ended and tried again. ettun keeps trying until
-one of these ends it:
+so when the first session logged in but ended before the tunnel was ready.
+
+With stock ET, the first session may also start before the network does, as on a
+laptop that starts its tunnels at login. When ET reports that the ET server
+could not be reached, ettun tries again without a limit. It cannot tell a
+missing network from a mistyped host name or port, a firewall, or a host without
+an ET server, so it keeps trying those too. It treats the same reports of the
+SSH client alike, but ET 7.0 hides them, so with that version a first session
+that passed ET's own check and that SSH could not start ends ettun at once. An
+adapter's messages have no agreed form, so a first session of an adapter that
+could not connect still ends ettun.
+
+A refused login in the first session ends ettun at once. After a start without
+a network, the first login runs unattended: ettun ends when it failed three
+times in a row, and the tunnel must be started again to log in by hand. A
+server that reports a missing tool also ends ettun. Before a first session was
+ready, ettun gives up as well after five sessions that logged in and in which
+the server then did not answer at all.
+
+ettun waits 1 second before the first restart and doubles the wait up to 30
+seconds, plus up to a second of jitter. A session that ran for a minute,
+including its login, resets the wait. A restart that is not ready after about
+two minutes is ended and tried again. ettun keeps trying until one of these ends
+it:
 
 - a stop request, such as Ctrl-C or TERM, which also ends a wait at once
 - transport status 78, which means that a launch gate refused

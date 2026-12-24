@@ -29,6 +29,14 @@ echo "=== ettun session restart ==="
 #   hold     becomes ready and stays up until ettun closes the control stream
 #   fail     cannot reach the server
 #   refuse   a launch gate refuses
+#   offline  OpenSSH cannot connect, for example without a network
+#   unnamed  the same for a host name that does not resolve
+#   closed   the jump host works, but cannot reach the server
+#   noserver the ET server's port does not answer, so ET does not log in
+#   denied   the server refuses the login
+#   hopless  the jump host refuses the login, which also looks like a lost
+#            connection to the server
+#   barred   the jump host logs in, but does not allow the connection
 session_helper="$tmp/session.py"
 cat >"$session_helper" <<'PY'
 import glob
@@ -159,8 +167,25 @@ _write_stub "$bin/session-transport" \
   'case $session in' \
   '  fail) printf "could not reach the server\n" >&2; exit 1 ;;' \
   '  refuse) exit 78 ;;' \
+  '  offline) printf "ssh: connect to host gateway.example port 22: Network is unreachable\r\n" >&2; exit 1 ;;' \
+  '  unnamed) printf "ssh: Could not resolve hostname gateway.example: nodename nor servname provided, or not known\r\n" >&2; exit 1 ;;' \
+  '  closed) printf "channel 0: open failed: connect failed: No route to host\r\nstdio forwarding failed\r\n" >&2; exit 1 ;;' \
+  '  noserver) printf "Could not reach the ET server: gateway.example:2022\n"; exit 1 ;;' \
+  '  denied) printf "user@gateway.example: Permission denied (publickey).\r\n" >&2; exit 1 ;;' \
+  '  barred) printf "channel 0: open failed: administratively prohibited: open failed\r\nstdio forwarding failed\r\nkex_exchange_identification: Connection closed by remote host\r\n" >&2; exit 1 ;;' \
+  '  hopless) printf "user@jump.example: Permission denied (publickey).\r\nkex_exchange_identification: Connection closed by remote host\r\n" >&2; exit 1 ;;' \
   'esac' \
   'exec "$ETTUN_TEST_PYTHON" "$session_helper" "$session" "$2" "${token%%:*}"'
+
+# The same as the ET client, which gets its forwards as an option.
+printf -v session_transport_q '%q' "$bin/session-transport"
+_write_stub "$bin/session-et" \
+  'while (($# > 1)); do' \
+  '  [[ $1 != --tunnel ]] || tunnel=$2' \
+  '  shift' \
+  'done' \
+  "exec $session_transport_q \"\$1\" \"\$tunnel\" -"
+stock_et=(-u ETTUN_TRANSPORT ETTUN_ET="$bin/session-et")
 
 # Runs a command on its own terminal, and types Ctrl-C once FILE holds TEXT.
 terminal_driver="$tmp/terminal.py"
@@ -522,6 +547,89 @@ _assert_exit "restart off: an early end has its own status" 69 "$restart_exit"
 _assert_contains "restart off: an early end does not guess" \
   "the session ended before the tunnel was ready, and gateway.example did not say why" \
   "$(cat "$restart_dir/stderr")"
+
+# A laptop starts its tunnels before it is online. The first launch may ask for
+# a login, but nobody may be there any more when the network is.
+_start_sessions "offline unnamed closed noserver hold" "${stock_et[@]}"
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "no network at first: keeps trying until the server answers"
+else
+  _fail "no network at first: keeps trying until the server answers"
+fi
+_assert_eq "no network at first: runs each session once" \
+  "offline unnamed closed noserver hold" "$(_session_words)"
+_assert_eq "no network at first: only the first launch may ask" \
+  "- 1 1 1 1" "$(awk '{ sub("unattended=", "", $2)
+    if ($2 == "") $2 = "-"
+    printf "%s%s", sep, $2; sep = " " }' "$restart_dir/log")"
+_assert_contains "no network at first: says why" \
+  "the tunnel did not start: gateway.example could not be reached; restarting in 1s" \
+  "$(cat "$restart_dir/stderr")"
+kill -TERM "$restart_pid"
+_finish_sessions "no network at first"
+
+# It has no limit, unlike a server that never answers.
+_start_sessions "offline" "${stock_et[@]}"
+_wait_for_sessions 7 || _fail "no network for long: is still trying"
+if kill -0 "$restart_pid" 2>/dev/null; then
+  _pass "no network for long: is still trying"
+else
+  _fail "no network for long: is still trying"
+fi
+kill -TERM "$restart_pid"
+_finish_sessions "no network for long"
+_assert_exit "no network for long: stops on request" 143 "$restart_exit"
+
+# Once it waits for the network, the server can refuse logins while it boots.
+_start_sessions "offline denied hold" "${stock_et[@]}"
+if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+  _pass "login refused after no network: is tried again"
+else
+  _fail "login refused after no network: is tried again"
+fi
+kill -TERM "$restart_pid"
+_finish_sessions "login refused after no network"
+# A login that needs a person never works unattended, so it ends soon.
+_start_sessions "offline denied" "${stock_et[@]}"
+_finish_sessions "login needs a person after no network"
+_assert_exit "login needs a person after no network: ends" 1 "$restart_exit"
+_assert_eq "login needs a person after no network: gets three tries" \
+  "offline denied denied denied" "$(_session_words)"
+_assert_contains "login needs a person after no network: says what to do" \
+  "3 unattended logins to gateway.example failed; start the tunnel again to log in" \
+  "$(cat "$restart_dir/stderr")"
+# Only failures in a row count, and none after a login that worked.
+for restart_case in "offline denied denied offline denied denied hold" \
+  "offline early denied denied denied denied hold"; do
+  _start_sessions "$restart_case" "${stock_et[@]}"
+  if _wait_for_line_containing "$restart_dir/events" "hold ready"; then
+    _pass "$restart_case: keeps trying"
+  else
+    _fail "$restart_case: keeps trying"
+  fi
+  kill -TERM "$restart_pid"
+  _finish_sessions "$restart_case"
+done
+_start_sessions "offline refuse" "${stock_et[@]}"
+_finish_sessions "gate refuses after no network"
+_assert_exit "gate refuses after no network: ends" 78 "$restart_exit"
+
+# A first login that is refused needs a person, also at the jump host.
+for restart_case in denied hopless barred fail; do
+  _start_sessions "$restart_case" "${stock_et[@]}"
+  _finish_sessions "first login: $restart_case"
+  _assert_exit "first login: $restart_case ends ettun" 1 "$restart_exit"
+  _assert_eq "first login: $restart_case is not retried" \
+    "$restart_case" "$(_session_words)"
+done
+# An adapter reports by itself what can be tried again, and without restarts
+# nothing is.
+_start_sessions "offline"
+_finish_sessions "adapter without a network"
+_assert_exit "adapter without a network: ends" 1 "$restart_exit"
+_start_sessions "offline" -u ETTUN_SESSION_RESTART_V1 "${stock_et[@]}"
+_finish_sessions "restart off, no network"
+_assert_exit "restart off: no network ends ettun" 1 "$restart_exit"
 
 # A login that fails is not retried: the host may be wrong.
 _start_sessions "fail"
