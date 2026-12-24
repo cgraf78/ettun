@@ -41,7 +41,8 @@ load measurements.
   server, a first login that is refused at once or after that, the status
   record, the wait and a stop during it,
   refusals, a tunnel taken over by another launch before or during a wait,
-  runtime files removed during a long session, a restart that hangs, a reverse
+  runtime files removed during a long session, the traffic record with and
+  without answers from the far side, a restart that hangs, a reverse
   route, a busy local port, and Ctrl-C and foreground ownership on a
   pseudo-terminal. A unit check runs ettun's own wait function to read the
   delays. The cases that stop or replace a launch during a wait, and one plain

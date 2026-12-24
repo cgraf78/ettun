@@ -64,6 +64,17 @@ RESTART_ATTACH_SECONDS=${ETTUN_INTERNAL_RESTART_ATTACH_SECONDS:-120}
 [[ "$RESTART_ATTACH_SECONDS" =~ ^[0-9]+$ ]] || RESTART_ATTACH_SECONDS=120
 # The control helper's exit status once its session was ready.
 ATTACHED_STATUS=10
+# With ETTUN_SESSION_TRAFFIC_V1, seconds from one answer to the next question.
+# ETTUN_INTERNAL_TRAFFIC_INTERVAL is an undocumented test hook.
+TRAFFIC_INTERVAL=${ETTUN_INTERNAL_TRAFFIC_INTERVAL:-15}
+[[ "$TRAFFIC_INTERVAL" =~ ^[0-9]{1,4}$ ]] || TRAFFIC_INTERVAL=15
+# The question, and in the far control handler also its answer, ETTUN_PONG.
+PING_MARKER=ETTUN_PING
+# How often the record of an unanswered question is renewed.
+TRAFFIC_REPORT=5
+# The helper looks about once a second, so a longer step of the wall clock means
+# that the computer slept.
+TRAFFIC_GAP=10
 # ET types --command into a login shell it has already started, so a startup
 # file that attaches to a multiplexer first would receive the command instead.
 # ET 7.0 and 7.1 both start the session's etterminal through the SSH bootstrap
@@ -408,9 +419,13 @@ private directory restarts a session that ends after it was ready, for example
 because the ET server rebooted, and with stock ET also a first one that could
 not reach VIA. The transport of every restart runs with ETTUN_UNATTENDED=1 and
 must not prompt.
+Setting ETTUN_SESSION_TRAFFIC_V1 to the absolute path of a record in a private
+directory asks VIA through the ready tunnel for a sign of life, and records
+whether it answered.
 
 Provider contract: remote-port-slot-v1
 Provider contract: session-restart-v1
+Provider contract: session-traffic-v1
 EOF
 }
 
@@ -1508,7 +1523,12 @@ elif [ "\$received_token" = "\$ETTUN_TOKEN" ]; then
   mv "\$ETTUN_CONTROL_GATE" "\$ETTUN_CONTROL_FILE" 2>/dev/null || exit 74
   trap wake_supervisor EXIT
   printf '%s\n' "\$ETTUN_CONFIRMED_MARKER" || exit 0
-  while IFS= read -r _; do :; done
+  # A client that wants to know whether the tunnel still carries traffic asks
+  # here, at most one question at a time.
+  while IFS= read -r received_question; do
+    [ "\$received_question" != "\$ETTUN_PING_MARKER" ] ||
+      printf '%s\n' "\$ETTUN_PONG_MARKER" || exit 0
+  done
 else
   printf 'invalid\n' >"\$ETTUN_CONTROL_FILE" || exit 74
 fi
@@ -1520,6 +1540,8 @@ export ETTUN_TOKEN="\$ettun_token"
 export ETTUN_ATTACHED_MARKER="\$ettun_attached_marker"
 export ETTUN_CONTROL_MARKER="\$ettun_control_marker"
 export ETTUN_CONFIRM_MARKER="\$ettun_confirm_marker"
+export ETTUN_PING_MARKER=ETTUN_PING
+export ETTUN_PONG_MARKER=ETTUN_PONG
 export ETTUN_CONFIRMED_MARKER="\$ettun_confirmed_marker"
 export ETTUN_STOP_MARKER="\$ettun_stop_marker"
 export ETTUN_STOPPED_MARKER="\$ettun_stopped_marker"
@@ -1887,6 +1909,10 @@ failed_logins=0
 fatal_status=""
 fatal_reason=""
 restart_record=""
+traffic_record=""
+traffic_seen=0
+traffic_idle=0
+traffic_waited=-1
 restart_count=0
 restart_delay=0
 ever_attached=0
@@ -1984,6 +2010,14 @@ kill_stopper_now() {
   stopper_job=""
 }
 
+# Interrupt what the control helper waits for, and succeed while it runs. Ask
+# the job table, not kill -0: a helper that died long ago can have left its PID to
+# an unrelated process.
+wake_control_helper() {
+  [[ $'\n'$(jobs -rp)$'\n' == *$'\n'"$control_helper_pid"$'\n'* ]] || return 1
+  kill -USR1 "$control_helper_pid" 2>/dev/null || true
+}
+
 # Wait for the control helper to end by itself once its transport has exited.
 # Loopback normally accepts or refuses at once, but a listener whose accept
 # queue is full drops the SYN, and so does macOS for a socket bound without
@@ -1996,10 +2030,7 @@ kill_stopper_now() {
 finish_control_helper() {
   local pause=0.02 slow_after=$((SECONDS + 2))
 
-  # Ask the job table, not kill -0: a helper that died long ago can have left
-  # its PID to an unrelated process.
-  while [[ $'\n'$(jobs -rp)$'\n' == *$'\n'"$control_helper_pid"$'\n'* ]]; do
-    kill -USR1 "$control_helper_pid" 2>/dev/null || true
+  while wake_control_helper; do
     # A stuck connect fails on the first signal it gets. A helper still here
     # after that waits for something no signal can hurry, perhaps for as long as
     # the session runs, so stop spending CPU on it.
@@ -2070,6 +2101,8 @@ stop_transport() {
   # of old temporary files removed.
   [[ -d "$runtime_dir" ]] || mkdir -m 700 "$runtime_dir" 2>/dev/null || true
   : >"$runtime_dir/control.stop"
+  # It may be waiting for an answer instead of polling.
+  [[ -z "$control_helper_pid" ]] || wake_control_helper || true
 
   # Before Bash 5.1 a SIGINT that arrives during its own trap does not run the
   # trap again (up to 4.2, that holds for every signal). A graceful stop inside
@@ -2101,7 +2134,8 @@ end_transport() {
     # a stopped transport group runnable so ET can deliver EOF and the remote
     # supervisor can reap its relay before the launcher exits. The helper holds
     # that stream on fd 9 and closes it itself at its next poll of
-    # control.stop (within one 0.1 s nap), the same ordered close the remote
+    # control.stop (within one 0.1 s nap, or on USR1 while it waits for an
+    # answer), the same ordered close the remote
     # supervisor has always seen; killing the helper instead once left a real
     # ET session stuck connected. Poll briefly so the launcher returns as soon
     # as ET exits; the hint still waits ~5 s. Only force_stop, which exits,
@@ -2206,6 +2240,7 @@ cleanup_local() {
   # A stop can land between writing a record and renaming it into place.
   [[ -z "$restart_record" ]] ||
     remove_existing "$restart_record" "$restart_record.tmp"
+  [[ -z "$traffic_record" ]] || remove_existing "$traffic_record"
   if [[ -n "$tunnel_claim" ]]; then
     remove_existing "$tunnel_claim.$$"
     if owns_tunnel; then
@@ -2366,6 +2401,76 @@ wait_to_restart() {
   exit_if_replaced
 }
 
+# Record in ETTUN_SESSION_TRAFFIC_V1 whether the far side answers. The line has a
+# fixed width and is written in place, so a reader never finds it empty once it
+# was written, and no process has to rename it.
+report_traffic() {
+  printf '%-8s %7d\n' "$1" "$2" 1<>"$traffic_record"
+} 2>/dev/null
+
+# Account for the time since the last look, and succeed when a question is due.
+# Only time without a break counts as waiting: after a sleep the network needs a
+# moment to return, and a closed laptop wakes briefly many times.
+traffic_due() {
+  local step=$((SECONDS - traffic_seen)) before=$traffic_waited
+
+  traffic_seen=$SECONDS
+  if ((step < 0 || step > TRAFFIC_GAP)); then
+    # It slept, or somebody set the clock.
+    traffic_idle=$TRAFFIC_INTERVAL
+    step=0
+    if ((traffic_waited >= 0)); then
+      traffic_waited=0
+      report_traffic waiting 0
+    fi
+  fi
+  if ((traffic_waited < 0)); then
+    traffic_idle=$((traffic_idle + step))
+    ((traffic_idle >= TRAFFIC_INTERVAL))
+    return
+  fi
+  traffic_waited=$((traffic_waited + step))
+  ((traffic_waited / TRAFFIC_REPORT <= before / TRAFFIC_REPORT)) ||
+    report_traffic waiting "$traffic_waited"
+  return 1
+}
+
+# Ask the far supervisor through the held control stream (fd 9) whether the
+# tunnel carries traffic, until the session ends or has to stop. ET queues what it
+# cannot deliver, so there is never more than one open question; its late answer
+# is also the sign that the tunnel is back. Any complete line is an answer: a
+# timeout can cut one in two, and waiting for the lost half would never end.
+watch_traffic() {
+  local child_pid="$1" launcher_pid="$2" answer_status
+
+  # A write to a stream that ET dropped must not kill the helper.
+  trap '' PIPE
+  # The launcher asks for a stop with control.stop and this signal. Closing the
+  # stream is the stop request to the far side, and it ends the read below.
+  trap 'exec 9>&- 9<&-' USR1
+  traffic_seen=$SECONDS
+  traffic_idle=$TRAFFIC_INTERVAL
+  traffic_waited=-1
+  while kill -0 "$child_pid" 2>/dev/null &&
+    kill -0 "$launcher_pid" 2>/dev/null &&
+    [[ ! -e "$runtime_dir/control.stop" ]]; do
+    if traffic_due; then
+      printf '%s\n' "$PING_MARKER" >&9 || :
+      traffic_waited=0
+    fi
+    answer_status=0
+    read -r -t 1 -u 9 _ || answer_status=$?
+    if ((answer_status == 0)); then
+      traffic_waited=-1
+      traffic_idle=0
+      report_traffic answered 0
+    elif ((answer_status <= 128)); then
+      # A closed stream fails at once. Bash 3.2 reports a timeout this way too.
+      nap 0.1
+    fi
+  done
+} 2>/dev/null
+
 control_handoff_helper() {
   local launcher_pid="$1" stop_for_handoff="$2"
   local attached_marker="ETTUN_ATTACHED:$stop_token"
@@ -2469,6 +2574,8 @@ control_handoff_helper() {
                 kill -STOP -- "-$child_pid" 2>/dev/null ||
                   return "$ATTACHED_STATUS"
               fi
+              [[ -z "$traffic_record" ]] ||
+                watch_traffic "$child_pid" "$launcher_pid"
               while kill -0 "$child_pid" 2>/dev/null &&
                 [[ ! -e "$runtime_dir/control.stop" ]]; do
                 kill -0 "$launcher_pid" 2>/dev/null || {
@@ -2833,6 +2940,8 @@ run_transport() {
       ((helper_status != ATTACHED_STATUS)) || session_attached=1
       control_helper_pid=""
       control_helper_job=""
+      # The next session has to prove itself.
+      [[ -z "$traffic_record" ]] || remove_existing "$traffic_record"
     fi
   fi
   wait "$stdout_pid" 2>/dev/null || true
@@ -2983,10 +3092,18 @@ if [[ ${ETTUN_SESSION_RESTART_V1+x} == x ]]; then
   fi
   remove_existing "$restart_record" "$restart_record.tmp"
 fi
+if [[ ${ETTUN_SESSION_TRAFFIC_V1+x} == x ]]; then
+  traffic_record=$ETTUN_SESSION_TRAFFIC_V1
+  if [[ "$traffic_record" != /* || "$traffic_record" == *[[:cntrl:]]* ||
+    -d "$traffic_record" ]] || ! private_dir "${traffic_record%/*}"; then
+    die_usage "invalid session traffic record: $traffic_record"
+  fi
+  remove_existing "$traffic_record"
+fi
 # The slot belongs to the engine. A selected transport adapter receives only
 # its documented argv and cannot silently reinterpret provider coordination.
 unset ETTUN_REMOTE_PORT_SLOT_V1 ETTUN_TRANSPORT_SINGLE_INVOCATION_V1 \
-  ETTUN_SESSION_RESTART_V1 ETTUN_UNATTENDED
+  ETTUN_SESSION_RESTART_V1 ETTUN_SESSION_TRAFFIC_V1 ETTUN_UNATTENDED
 
 if [[ -n "${ETTUN_TRANSPORT:-}" && $jump_host_set -eq 1 ]]; then
   die_usage "--jump-host requires stock ET"

@@ -3338,6 +3338,8 @@ def exchange(target):
         ETTUN_CONFIRMED_MARKER=f"ETTUN_CONFIRMED:{token}",
         ETTUN_STOP_MARKER=f"ETTUN_STOP:{token}",
         ETTUN_STOPPED_MARKER=f"ETTUN_STOPPED:{token}",
+        ETTUN_PING_MARKER="ETTUN_PING",
+        ETTUN_PONG_MARKER="ETTUN_PONG",
     )
     if target == os.getpid():
         # A rejected attempt can exit just as its listener is being reaped.
@@ -3388,10 +3390,15 @@ def exchange(target):
         replies.append(stream.readline().decode().strip())
         connection.sendall(f"ETTUN_CONFIRM:{token}\n".encode())
         replies.append(stream.readline().decode().strip())
+        # Each question gets one answer, and anything else gets none.
+        connection.sendall(b"something else\nETTUN_PING\nETTUN_PING\n")
+        replies.append(stream.readline().decode().strip())
+        replies.append(stream.readline().decode().strip())
         # The socket closes only once its file object has closed too.
         stream.close()
     listener.wait(timeout=wait)
     expected = ["ETTUN_CONTROL", f"ETTUN_ATTACHED:{token}", f"ETTUN_CONFIRMED:{token}"]
+    expected += ["ETTUN_PONG", "ETTUN_PONG"]
     return "ok" if replies == expected else f"bad:{replies!r}"
 
 
