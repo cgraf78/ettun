@@ -37,7 +37,9 @@ load measurements.
 - `ettun-restart-test` covers session restarts with a scripted transport that
   completes the real control handshake: a server that goes away and returns, a
   first session that ends before it is ready, with and without a reason reported
-  over the control port, the status record, the wait and a stop during it,
+  over the control port, a first session of stock ET that cannot reach the
+  server, a first login that is refused at once or after that, the status
+  record, the wait and a stop during it,
   refusals, a tunnel taken over by another launch before or during a wait,
   runtime files removed during a long session, a restart that hangs, a reverse
   route, a busy local port, and Ctrl-C and foreground ownership on a
