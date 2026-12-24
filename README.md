@@ -196,6 +196,7 @@ bootstrap needs: `base64`, `gzip`, a SHA-256 tool, or `socat` or `ncat`.
 | `ETTUN_REMOTE_PORT_SLOT_V1` | For orchestrators such as [fwdports](https://github.com/cgraf78/fwdports). Provider-assigned integer from 0 through 818 that selects one disjoint generated-port palette. |
 | `ETTUN_TRANSPORT_SINGLE_INVOCATION_V1` | For orchestrators such as [fwdports](https://github.com/cgraf78/fwdports). Prevalidated provider assertion that the selected adapter must not be reinvoked. The only accepted value is `1`. |
 | `ETTUN_SESSION_RESTART_V1` | For orchestrators such as [fwdports](https://github.com/cgraf78/fwdports). Absolute path of a status record in a private directory. Setting it turns on [session restarts](#session-restarts). |
+| `ETTUN_SESSION_TRAFFIC_V1` | For orchestrators such as [fwdports](https://github.com/cgraf78/fwdports). Absolute path of a record in a private directory. Setting it turns on the [traffic record](#traffic-record). |
 
 Without `ETTUN_CLIENT_ID`, ettun creates a private identity at
 `${XDG_STATE_HOME:-$HOME/.local/state}/ettun/client-id`. The identity is not an
@@ -262,6 +263,38 @@ variables from the first session's environment, and an inherited
 `ETTUN_UNATTENDED` has no effect.
 
 `ettun --help` prints `Provider contract: session-restart-v1` when this is
+supported.
+
+### Traffic record
+
+A local ET client accepts connections even while it has no network, so a
+successful connect to the local port does not show that a tunnel works. With
+`ETTUN_SESSION_TRAFFIC_V1` set, ettun asks the far supervisor for a sign of life
+through the ready tunnel, over the control connection that it holds anyway, 15
+seconds after each answer.
+
+The variable names a record. Its directory must belong to the user and be
+writable by nobody else, and no other launch may use the same path. The record
+is one line of fixed width, a word and a number:
+
+- `answered 0`: the far side answered. The next question follows within 15
+  seconds.
+- `waiting N`: the last question has had no answer for N seconds. ettun writes
+  this every five seconds. N starts again at 0 after the computer slept or its
+  clock was set, because the network then needs a moment to return.
+
+ettun writes the line in place, and removes the record when a session ends. No
+record, or an empty one, means that no session is ready, or that its first
+question is only a few seconds old. A line older than 30 seconds says nothing,
+for example right after a sleep.
+
+An answer proves that the ET connection works and that the far relay listens. It
+does not prove that a service behind the relay runs. A missing answer is no proof
+of a broken tunnel either: ET resumes after an outage, and the question then
+arrives late, or it waits behind a large upload that ET has queued. ettun
+therefore never ends a session because of it.
+
+`ettun --help` prints `Provider contract: session-traffic-v1` when this is
 supported.
 
 ### Transport adapter contract

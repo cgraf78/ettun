@@ -27,6 +27,10 @@ echo "=== ettun session restart ==="
 #   late     like end, but a client that shows output prints why it ended
 #   detached like hang, with a child in its own process group
 #   hold     becomes ready and stays up until ettun closes the control stream
+#   talk     like hold, and answers every question about traffic
+#   brief    like talk, but ends after its first answer
+#   mute     like hold, and answers a question only once the test allows it
+#   broken   like talk, but cuts its first answer in two
 #   fail     cannot reach the server
 #   refuse   a launch gate refuses
 #   offline  OpenSSH cannot connect, for example without a network
@@ -41,6 +45,7 @@ session_helper="$tmp/session.py"
 cat >"$session_helper" <<'PY'
 import glob
 import os
+import select
 import shutil
 import signal
 import socket
@@ -108,6 +113,35 @@ if mode == "hold":
     connection.settimeout(None)
     reader.read()
     sys.exit(0)
+if mode in ("talk", "brief", "mute", "broken"):
+    record("ready")
+    connection.settimeout(None)
+    asked = 0
+    while reader.readline() == b"ETTUN_PING\n":
+        asked += 1
+        record(f"asked {asked}")
+        # A closed stream reads as the end, and must not leave this waiting.
+        while mode == "mute" and not os.path.exists(os.environ["ETTUN_TEST_RELEASE"]):
+            if select.select([connection], [], [], 0.05)[0]:
+                break
+        if mode == "broken" and asked == 1:
+            connection.sendall(b"ETTUN_PO")
+            # Longer than the second that ettun waits in one read.
+            time.sleep(1.5 * float(os.environ.get("ETTUN_TEST_TIME_SCALE", "1")))
+            connection.sendall(b"NG\n")
+        else:
+            connection.sendall(b"ETTUN_PONG\n")
+        if mode == "brief":
+            # End only once ettun has recorded the answer.
+            traffic = os.path.join(
+                os.path.dirname(os.environ["ETTUN_TEST_EVENTS"]), "status", "traffic"
+            )
+            deadline = time.monotonic() + wait
+            while not os.path.exists(traffic) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            break
+    record("closed")
+    sys.exit(0)
 # ettun publishes attachment after this reply. End only once it has.
 runtime = os.environ["TMPDIR"]
 deadline = time.monotonic() + wait
@@ -163,7 +197,7 @@ _write_stub "$bin/session-transport" \
   '((count < ${#sessions[@]})) || count=$((${#sessions[@]} - 1))' \
   'session=${sessions[count]}' \
   'token=${ETTUN_RETRY_MARKER#ETTUN_COLLISION:}' \
-  'printf "%s unattended=%s restart=%s %s\n" "$session" "${ETTUN_UNATTENDED:-}" "${ETTUN_SESSION_RESTART_V1:-}" "$2" >>"$ETTUN_TEST_LOG"' \
+  'printf "%s unattended=%s restart=%s %s\n" "$session" "${ETTUN_UNATTENDED:-}" "${ETTUN_SESSION_RESTART_V1:-}${ETTUN_SESSION_TRAFFIC_V1:-}" "$2" >>"$ETTUN_TEST_LOG"' \
   'case $session in' \
   '  fail) printf "could not reach the server\n" >&2; exit 1 ;;' \
   '  refuse) exit 78 ;;' \
@@ -273,6 +307,7 @@ _launch_sessions() {
   shift
   restart_dir="$tmp/restart-$restart_port$restart_suffix"
   restart_record="$restart_dir/status/restarts"
+  traffic_record="$restart_dir/status/traffic"
   restart_claim="$test_home/state/ettun/active.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-$restart_port"
   mkdir -p "$restart_dir/status" "$restart_dir/tmp"
   # ettun refuses a record that others could replace, whatever the umask.
@@ -843,6 +878,126 @@ for restart_case in relative/path "$tmp/missing-dir/record" "$tmp" \
   _assert_exit "bad restart record: rejects ${restart_case#"$tmp"}" \
     2 "$restart_exit"
 done
+
+# The far side answers through the ready tunnel, and goes on doing so.
+traffic_env() {
+  traffic_on=(ETTUN_SESSION_TRAFFIC_V1="$tmp/restart-$((restart_port + 1))/status/traffic"
+    ETTUN_INTERNAL_TRAFFIC_INTERVAL=1)
+}
+traffic_env
+_start_sessions "talk" "${traffic_on[@]}"
+if _wait_for_line_containing "$restart_dir/events" "talk asked 3"; then
+  _pass "traffic: asks again after an answer"
+else
+  _fail "traffic: asks again after an answer"
+fi
+_assert_eq "traffic: records the answer" "answered       0" "$(cat "$traffic_record")"
+_assert_eq "traffic: the transport does not get the variable" "talk unattended= restart=" \
+  "$(awk '{ print $1, $2, $3 }' "$restart_dir/log")"
+kill -TERM "$restart_pid"
+_finish_sessions "traffic"
+_assert_exit "traffic: stops on request" 143 "$restart_exit"
+_assert_eq "traffic: a stop closes the stream in order" "talk closed" \
+  "$(tail -n 1 "$restart_dir/events")"
+if [[ ! -e "$traffic_record" ]]; then
+  _pass "traffic: removes the record at the end"
+else
+  _fail "traffic: removes the record at the end"
+fi
+
+# Without an answer it waits, and does not pile up questions for later. A late
+# answer shows that the tunnel is back.
+traffic_env
+_start_sessions "mute" "${traffic_on[@]}"
+if _wait_for_line_containing "$traffic_record" "waiting"; then
+  _pass "no traffic: records the wait"
+else
+  _fail "no traffic: records the wait"
+fi
+_assert_eq "no traffic: asks once" "mute asked 1" "$(tail -n 1 "$restart_dir/events")"
+: >"$restart_dir/release"
+if _wait_for_line_containing "$traffic_record" "answered"; then
+  _pass "traffic returns: records the late answer"
+else
+  _fail "traffic returns: records the late answer"
+fi
+kill -TERM "$restart_pid"
+_finish_sessions "traffic returns"
+
+traffic_env
+_start_sessions "broken" "${traffic_on[@]}"
+if _wait_for_line_containing "$restart_dir/events" "broken asked 2"; then
+  _pass "answer cut in two: goes on asking"
+else
+  _fail "answer cut in two: goes on asking"
+fi
+kill -TERM "$restart_pid"
+_finish_sessions "answer cut in two"
+
+# An answer in one session says nothing about the next one.
+traffic_env
+_start_sessions "brief mute" "${traffic_on[@]}"
+if _wait_for_line_containing "$restart_dir/events" "mute asked 1"; then
+  _pass "restarted session: is asked again"
+else
+  _fail "restarted session: is asked again"
+fi
+_assert_not_contains "restarted session: does not inherit the answer" "answered" \
+  "$(cat "$traffic_record" 2>/dev/null || true)"
+kill -TERM "$restart_pid"
+_finish_sessions "restarted session"
+
+# Off unless asked for.
+_start_sessions "talk"
+_wait_for_line_containing "$restart_dir/events" "talk ready" ||
+  _fail "traffic off: gets ready"
+kill -TERM "$restart_pid"
+_finish_sessions "traffic off"
+_assert_eq "traffic off: asks nothing" "talk ready,talk closed," \
+  "$(tr '\n' , <"$restart_dir/events")"
+for restart_case in relative/path "$tmp/missing-dir/record" "$tmp" \
+  "$tmp/shared-dir/record"; do
+  _start_sessions "end" ETTUN_SESSION_TRAFFIC_V1="$restart_case"
+  _finish_sessions "bad traffic record"
+  _assert_exit "bad traffic record: rejects ${restart_case#"$tmp"}" \
+    2 "$restart_exit"
+done
+
+# Sleeping and setting the clock cannot be done here, so run ettun's own
+# accounting with a clock that this test sets. Each look prints what it records
+# and whether a question is due.
+traffic_unit="$tmp/traffic-unit.bash"
+{
+  grep -E '^TRAFFIC_(INTERVAL|REPORT|GAP)=' "$SCRIPT"
+  sed -n '/^traffic_due() {$/,/^}$/p' "$SCRIPT"
+} >"$traffic_unit"
+_traffic_looks() {
+  # shellcheck disable=SC2034,SC2317,SC2329 # used by the function under test
+  (
+    report_traffic() { printf '%s-%s ' "$1" "$2"; }
+    # shellcheck source=/dev/null
+    . "$traffic_unit"
+    traffic_waited=$1 traffic_idle=$2 traffic_seen=1000
+    shift 2
+    for SECONDS in "$@"; do
+      if traffic_due; then printf 'ask '; else printf '. '; fi
+    done
+  )
+}
+_assert_eq "traffic clock: asks when the interval is over" ". . ask " \
+  "$(_traffic_looks -1 0 1007 1014 1015)"
+_assert_eq "traffic clock: records a long wait every five seconds" \
+  ". waiting-6 . . waiting-10 . waiting-15 . " \
+  "$(_traffic_looks 0 0 1003 1006 1009 1010 1015)"
+_assert_eq "traffic clock: a sleep starts the wait again" \
+  "waiting-54 . waiting-0 . . waiting-5 . " \
+  "$(_traffic_looks 49 0 1005 4000 4004 4005)"
+_assert_eq "traffic clock: asks at once after a sleep" ". ask " \
+  "$(_traffic_looks -1 0 1001 4000)"
+_assert_eq "traffic clock: asks at once after the clock was set back" ". ask " \
+  "$(_traffic_looks -1 0 1001 500)"
+_assert_eq "traffic clock: a clock set back starts the wait again" \
+  "waiting-0 . waiting-5 . " "$(_traffic_looks 58 0 500 505)"
 
 # The real waits take minutes, so run ettun's own function with a counting nap.
 restart_unit="$tmp/restart-unit.bash"
