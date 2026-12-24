@@ -560,7 +560,8 @@ _assert_eq "no network at first: runs each session once" \
   "offline unnamed closed noserver hold" "$(_session_words)"
 _assert_eq "no network at first: only the first launch may ask" \
   "- 1 1 1 1" "$(awk '{ sub("unattended=", "", $2)
-    printf "%s%s", sep, $2 == "" ? "-" : $2; sep = " " }' "$restart_dir/log")"
+    if ($2 == "") $2 = "-"
+    printf "%s%s", sep, $2; sep = " " }' "$restart_dir/log")"
 _assert_contains "no network at first: says why" \
   "the tunnel did not start: gateway.example could not be reached; restarting in 1s" \
   "$(cat "$restart_dir/stderr")"
