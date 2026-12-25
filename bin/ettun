@@ -182,6 +182,10 @@ clear_read_timeout() {
 # ps zombie check then runs only about every half second of nap time, since a
 # zombie is a rare, transient state that Bash's own reaping usually hides.
 # One-shot decisions and the sleep fallback check every call, as before.
+# An empty answer from ps means that PID was reaped after kill -0 saw it, or that
+# ps cannot tell; a second kill -0 decides which. Its result needs an explicit
+# return value: signal traps call this too, and there a bare return gives the
+# status from before the signal.
 process_is_live() {
   local pid="$1" round_cs="${2:-0}" state
 
@@ -192,6 +196,10 @@ process_is_live() {
     zombie_check_cs=0
   fi
   state=$(ps -o stat= -p "$pid" 2>/dev/null || true)
+  if [[ -z "$state" ]]; then
+    kill -0 "$pid" 2>/dev/null || return 1
+    return 0
+  fi
   [[ "$state" != Z* ]]
 }
 
@@ -1119,7 +1127,12 @@ process_is_running() {
   process_pid=\$1
   kill -0 "\$process_pid" 2>/dev/null || return 1
   process_state=\$(ps -o stat= -p "\$process_pid" 2>/dev/null || :)
-  case "\$process_state" in *Z*) return 1 ;; esac
+  case "\$process_state" in
+    *Z*) return 1 ;;
+    # It was reaped after the first look, or ps cannot tell. Taking a process
+    # that is gone for a running one would keep a dead owner's relay in place.
+    '') kill -0 "\$process_pid" 2>/dev/null || return 1 ;;
+  esac
   return 0
 }
 # POSIX sleep takes whole seconds; fractions are a common extension. Poll in
