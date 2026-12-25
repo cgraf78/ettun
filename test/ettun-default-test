@@ -1583,7 +1583,7 @@ _assert_contains "default launch: serializes same-key remote startup" \
 _assert_contains "default launch: directly execs the observable control listener" \
   'exec ncat --listen --recv-only' "$commands"
 _assert_contains "default launch: treats zombie control listeners as stopped" \
-  'case "$process_state" in *Z*) return 1' "$commands"
+  '*Z*) return 1' "$commands"
 _assert_contains "default launch: defers remote signals through child PID publication" \
   'defer_remote_signals' "$commands"
 _assert_contains "default launch: cleans direct relay children on exit" \
@@ -2994,6 +2994,65 @@ for stuck_case in accepted unasked other-token other-process; do
   kill -KILL "$stuck_pid" "$stuck_child" 2>/dev/null || true
   _reap "$stuck_pid" "stuck owner ($stuck_case)" 2>/dev/null || true
   rm -rf "$stuck_dir"
+done
+
+# A killed process can be reaped between the kill -0 and the ps of one check,
+# too rarely to provoke here. Both checks must then say that it is gone, but
+# still trust kill -0 where ps cannot tell. Stubs give each pair of answers.
+# With a last argument the check runs in a signal trap, right after a command
+# with that exit status, which must not leak into the answer.
+_process_check_probe() {
+  local shell=$1 function=$2 source=$3
+  shift 3
+  "$shell" -c "$(sed -n "/^$function() {\$/,/^}\$/p" <<<"$source")"'
+    nap_enabled=0
+    looks=0
+    process_check=$1
+    last_look=$2
+    ps_answer=$3
+    kill() {
+      looks=$((looks + 1))
+      [ "$looks" -le "$last_look" ]
+    }
+    ps() {
+      [ -n "$ps_answer" ] || return 1
+      printf "%s\n" "$ps_answer"
+    }
+    answer() {
+      if "$process_check" 12345; then echo running; else echo gone; fi
+    }
+    if [ -n "${4:-}" ]; then
+      trap answer USR1
+      sh -c "kill -USR1 \$PPID; exit $4"
+    else
+      answer
+    fi
+    :
+  ' _ "$function" "$@" 2>&1
+}
+for process_check in process_is_running process_is_live; do
+  if [[ $process_check == process_is_running ]]; then
+    check_shell='sh'
+    check_source=$poll_command
+  else
+    check_shell=$BASH
+    check_source=$(<"$SCRIPT")
+  fi
+  # Arguments: how many kill -0 calls still find the process, what ps says.
+  _assert_eq "$process_check: sees a running process" running \
+    "$(_process_check_probe "$check_shell" "$process_check" "$check_source" 9 S)"
+  _assert_eq "$process_check: a zombie is gone" gone \
+    "$(_process_check_probe "$check_shell" "$process_check" "$check_source" 9 Z)"
+  _assert_eq "$process_check: one reaped during the check is gone" gone \
+    "$(_process_check_probe "$check_shell" "$process_check" "$check_source" 1 '')"
+  _assert_eq "$process_check: trusts kill -0 when ps cannot tell" running \
+    "$(_process_check_probe "$check_shell" "$process_check" "$check_source" 9 '')"
+  for trap_status in 0 1; do
+    _assert_eq "$process_check: in a trap after status $trap_status, one reaped is gone" gone \
+      "$(_process_check_probe "$check_shell" "$process_check" "$check_source" 1 '' "$trap_status")"
+    _assert_eq "$process_check: in a trap after status $trap_status, trusts kill -0" running \
+      "$(_process_check_probe "$check_shell" "$process_check" "$check_source" 9 '' "$trap_status")"
+  done
 done
 
 # Bash 5.1 can lose a child when a wake interrupts wait, and then blocks for
