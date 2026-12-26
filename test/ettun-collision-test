@@ -1477,7 +1477,8 @@ wait_signal_traps=$(awk '
   remote || /^ *#/ || !/(^|[;{(&|]) *trap / { next }
   /trap (\047\047|"" |- )/ || / EXIT$/ || /forget_wait_signal/ || /kill -KILL 0/ { next }
   /trap \047(stop_transport|force_stop) [0-9]+\047 / { next }
-  /trap \047exec 9>&- 9<&-\047 USR1$/ || /trap \047:\047 (USR1|TSTP)$/ { next }
+  /trap \047exec 9>&- 9<&-\047 USR1$/ || /trap \047:\047 USR1$/ { next }
+  /trap \047:\047 TSTP$/ && !replaced++ { next }
   { print FNR ": " $0 }
 ' "$SCRIPT")
 _assert_eq "leftover signal: every trap before a wait forgets it" "" "$wait_signal_traps"
@@ -1500,17 +1501,20 @@ if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1)));
     sed -n '/^forget_wait_signal() {/,/^}/p' "$SCRIPT"
     cat <<'SH'
 [[ $1 == forget ]] || forget_wait_signal() { :; }
-got=0 status=0
+ready=$2 got=0 status=0
 _reap() {
   wait "$1" || status=$?
 }
 trap 'forget_wait_signal; got=1' USR1
-(sleep 0.2; kill -USR1 "$$") &
+(until [[ -e $ready ]]; do sleep 0.05; done; sleep 0.05; kill -USR1 "$$") &
 (exit 0) &
 _reap "$!"
-# Only arithmetic until the signal is here: Bash still takes itself to be inside
-# that `wait`, and any other command would end that.
-while ((got == 0)); do ((1)); done
+# Ask for the signal only now, or a slow first child lets that `wait` take it.
+# No builtin until it is here, only a bare redirection and arithmetic: Bash still
+# takes itself to be inside that `wait`, and a builtin would end that.
+# shellcheck disable=SC2188
+>"$ready"
+while ((got == 0 && SECONDS < 30)); do ((1)); done
 status=0
 (sleep 0.2; exit 7) &
 _reap "$!"
@@ -1518,9 +1522,9 @@ printf '%s' "$status"
 SH
   } >"$wait_signal_script"
   _assert_eq "leftover signal: the next wait is not interrupted" 7 \
-    "$("$BASH" "$wait_signal_script" forget)"
+    "$("$BASH" "$wait_signal_script" forget "$tmp/leftover-ready-1")"
   _assert_eq "leftover signal: without the call it is" "$((128 + $(kill -l USR1)))" \
-    "$("$BASH" "$wait_signal_script" keep)"
+    "$("$BASH" "$wait_signal_script" keep "$tmp/leftover-ready-2")"
 fi
 # On every Bash the call is silent and waits for no child.
 wait_signal_result=$(
