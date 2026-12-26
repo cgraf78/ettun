@@ -1466,6 +1466,35 @@ _assert_eq "nap FIFO lint: nothing in ettun writes to the nap FIFO" "" \
 _assert_eq "nap FIFO lint: ettun opens the nap FIFO in one place" "1" \
   "$(grep -c 'exec 6<>"$nap_fifo"' "$SCRIPT")"
 
+# Bash can abort when a signal meets a `wait` that has just ended, so every trap
+# that a later `wait` can follow forgets the signal first (see
+# forget_wait_signal). Not needed: traps that only end the process. The generated
+# remote supervisor (its lines run between the two markers) has its own rules.
+wait_signal_traps=$(awk '
+  /^# Remote supervisor and bounded bootstrap generation/ { remote = 1 }
+  /^install_stop_traps\(\)/ { remote = 0 }
+  remote || !/^ *trap / || /^ *trap (\047\047|-) / || / EXIT$/ { next }
+  /forget_wait_signal/ || /kill -KILL 0/ { next }
+  /\047(stop_transport|force_stop) [0-9]+\047/ { next }
+  { print FNR ": " $0 }
+' "$SCRIPT")
+_assert_eq "leftover signal: every trap before a wait forgets it" "" "$wait_signal_traps"
+for wait_signal_function in stop_transport force_stop; do
+  _assert_eq "leftover signal: $wait_signal_function forgets it" 1 \
+    "$(sed -n "/^$wait_signal_function() {/,/^}/p" "$SCRIPT" | grep -c '^  forget_wait_signal$')"
+done
+# The call must stay silent and must not wait for a child, on every Bash.
+wait_signal_result=$(
+  eval "$(sed -n '/^forget_wait_signal() {/,/^}/p' "$SCRIPT")"
+  sleep 30 &
+  started=$SECONDS
+  forget_wait_signal 2>&1
+  printf 'status %s' "$?"
+  ((SECONDS - started < 10)) || printf ', slow'
+  kill "$!"
+)
+_assert_eq "leftover signal: forgetting it is silent and does not wait" "status 0" "$wait_signal_result"
+
 # Every process ettun launches costs a noticeable fraction of a second on a
 # host that vets each exec, so the local side waits with builtin naps and
 # skips work a stop does not need. With the exec recorder on PATH, check what
