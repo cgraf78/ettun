@@ -1467,23 +1467,62 @@ _assert_eq "nap FIFO lint: ettun opens the nap FIFO in one place" "1" \
   "$(grep -c 'exec 6<>"$nap_fifo"' "$SCRIPT")"
 
 # Bash can abort when a signal meets a `wait` that has just ended, so every trap
-# that a later `wait` can follow forgets the signal first (see
-# forget_wait_signal). Not needed: traps that only end the process. The generated
-# remote supervisor (its lines run between the two markers) has its own rules.
+# that a later `wait` can follow forgets the signal (see forget_wait_signal).
+# Not needed: traps that only end the process, the control helper's (it never
+# waits), and the one that is replaced before anything can wait. The generated
+# remote supervisor, between the two markers, is separate code.
 wait_signal_traps=$(awk '
   /^# Remote supervisor and bounded bootstrap generation/ { remote = 1 }
   /^install_stop_traps\(\)/ { remote = 0 }
-  remote || !/^ *trap / || /^ *trap (\047\047|-) / || / EXIT$/ { next }
-  /forget_wait_signal/ || /kill -KILL 0/ { next }
-  /\047(stop_transport|force_stop) [0-9]+\047/ { next }
+  remote || /^ *#/ || !/(^|[;{(&|]) *trap / { next }
+  /trap (\047\047|"" |- )/ || / EXIT$/ || /forget_wait_signal/ || /kill -KILL 0/ { next }
+  /trap \047(stop_transport|force_stop) [0-9]+\047 / { next }
+  /trap \047exec 9>&- 9<&-\047 USR1$/ || /trap \047:\047 (USR1|TSTP)$/ { next }
   { print FNR ": " $0 }
 ' "$SCRIPT")
 _assert_eq "leftover signal: every trap before a wait forgets it" "" "$wait_signal_traps"
+# In both functions the call comes after the traps for the next signal, and
+# before anything that waits.
 for wait_signal_function in stop_transport force_stop; do
-  _assert_eq "leftover signal: $wait_signal_function forgets it" 1 \
-    "$(sed -n "/^$wait_signal_function() {/,/^}/p" "$SCRIPT" | grep -c '^  forget_wait_signal$')"
+  _assert_eq "leftover signal: $wait_signal_function forgets it in time" "traps call wait" \
+    "$(sed -n "/^$wait_signal_function() {/,/^}/p" "$SCRIPT" | awk '
+      /^  trap / && last != "traps" { last = "traps"; order = order " traps" }
+      /^  forget_wait_signal$/ { last = "call"; order = order " call" }
+      /end_transport|kill_[a-z_]*now|kill_transport_tree/ && !waits { waits = 1; order = order " wait" }
+      END { print substr(order, 2) }')"
 done
-# The call must stay silent and must not wait for a child, on every Bash.
+# The effect: a leftover signal ends the next `wait` at once with 128 and the
+# signal. Bash before 5.1 cannot forget it. A script of its own, because `$$` of
+# a subshell is this suite.
+if ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))); then
+  wait_signal_script="$tmp/leftover-signal"
+  {
+    sed -n '/^forget_wait_signal() {/,/^}/p' "$SCRIPT"
+    cat <<'SH'
+[[ $1 == forget ]] || forget_wait_signal() { :; }
+got=0 status=0
+_reap() {
+  wait "$1" || status=$?
+}
+trap 'forget_wait_signal; got=1' USR1
+(sleep 0.2; kill -USR1 "$$") &
+(exit 0) &
+_reap "$!"
+# Only arithmetic until the signal is here: Bash still takes itself to be inside
+# that `wait`, and any other command would end that.
+while ((got == 0)); do ((1)); done
+status=0
+(sleep 0.2; exit 7) &
+_reap "$!"
+printf '%s' "$status"
+SH
+  } >"$wait_signal_script"
+  _assert_eq "leftover signal: the next wait is not interrupted" 7 \
+    "$("$BASH" "$wait_signal_script" forget)"
+  _assert_eq "leftover signal: without the call it is" "$((128 + $(kill -l USR1)))" \
+    "$("$BASH" "$wait_signal_script" keep)"
+fi
+# On every Bash the call is silent and waits for no child.
 wait_signal_result=$(
   eval "$(sed -n '/^forget_wait_signal() {/,/^}/p' "$SCRIPT")"
   sleep 30 &

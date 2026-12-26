@@ -166,16 +166,20 @@ nap_among_children() {
   nap "$1"
 }
 
-# Forget a signal that Bash saved up for the next `wait`. Call this first in
-# every trap that a `wait` can follow. When a signal comes just after a `wait`
-# ended, Bash still takes itself to be inside it, so it keeps the signal to
-# interrupt the next one. That one is open to interruption before it has saved
+# Forget a signal that Bash saved up for the next `wait`. Call this in every trap
+# that a `wait` can follow, before that `wait`. When a signal comes just after a
+# `wait` ended, Bash still takes itself to be inside it, so it keeps the signal
+# to interrupt the next one. That one is open to interruption before it has saved
 # the place to return to. If a child stops or ends in between, Bash (5.3 and its
 # development branch in 2026-12) jumps into the stack frame of an older `wait`
 # and aborts. The C library of Android makes that gap long: there, 6 of 1394
-# launches crashed when Ctrl-C met a stopping transport. A `wait -p` with an
-# invalid name returns before the gap and drops the signal. Bash before 5.1 has
-# no `-p` and refuses it without any effect.
+# launches crashed when Ctrl-C met a stopping transport, and none of 1938 with
+# this call. A `wait -p` with an invalid name returns before the gap and drops
+# the signal.
+#
+# Two cases stay open. A signal that arrives inside the gap itself can still
+# crash Bash, but that needs a second event within microseconds. And Bash before
+# 5.1 has no `-p`: it refuses the call and keeps the signal.
 forget_wait_signal() {
   wait -p 1 2>/dev/null || :
 }
@@ -2110,7 +2114,6 @@ force_stop() {
 stop_transport() {
   local status="$1"
 
-  forget_wait_signal
   # Signal traps are reentrant. Once graceful shutdown starts, another Ctrl-C
   # means the user prefers immediate local cleanup over waiting for ET recovery.
   if ((signal_status != 0)); then
@@ -2120,6 +2123,8 @@ stop_transport() {
   trap 'force_stop 129' HUP
   trap 'force_stop 130' INT
   trap 'force_stop 143' TERM
+  # Not earlier: a second signal must find the traps above.
+  forget_wait_signal
 
   if [[ -z "$transport_pid" ]]; then
     # This can interrupt a nap between two sessions.
@@ -2476,7 +2481,7 @@ watch_traffic() {
   trap '' PIPE
   # The launcher asks for a stop with control.stop and this signal. Closing the
   # stream is the stop request to the far side, and it ends the read below.
-  trap 'forget_wait_signal; exec 9>&- 9<&-' USR1
+  trap 'exec 9>&- 9<&-' USR1
   traffic_seen=$SECONDS
   traffic_idle=$TRAFFIC_INTERVAL
   traffic_waited=-1
@@ -2514,7 +2519,7 @@ control_handoff_helper() {
 
   trap '' HUP INT TERM
   # Caught, not ignored: see finish_control_helper.
-  trap 'forget_wait_signal' USR1
+  trap ':' USR1
   ettun_role=helper
   zombie_check_cs=0
 
@@ -2731,7 +2736,7 @@ run_transport() {
   # an unwanted Ctrl-Z policy during authentication. A caught no-op disposition
   # instead resets to default when Bash execs the worker; the worker can then
   # install its own TSTP coordination trap before launching the adapter.
-  trap 'forget_wait_signal' TSTP
+  trap ':' TSTP
   "$BASH" "${BASH_SOURCE[0]}" --ettun-transport-worker \
     "$runtime_dir" "$use_terminal_handoff" "$transport_path" "$et_path" \
     "$jump_host" "$via_host" "$tunnel_spec" "$reverse_tunnel_spec" \
