@@ -166,6 +166,24 @@ nap_among_children() {
   nap "$1"
 }
 
+# Forget a signal that Bash saved up for the next `wait`. Call this in every trap
+# that a `wait` can follow, before that `wait`. When a signal comes just after a
+# `wait` ended, Bash still takes itself to be inside it, so it keeps the signal
+# to interrupt the next one. That one is open to interruption before it has saved
+# the place to return to. If a child stops or ends in between, Bash (5.3 and its
+# development branch in 2026-12) jumps into the stack frame of an older `wait`
+# and aborts. The C library of Android makes that gap long: there, 6 of 1394
+# launches crashed when Ctrl-C met a stopping transport, and none of 1938 with
+# this call. A `wait -p` with an invalid name returns before the gap and drops
+# the signal.
+#
+# Two cases stay open. A signal that arrives inside the gap itself can still
+# crash Bash, but that needs a second event within microseconds. And Bash before
+# 5.1 has no `-p`: it refuses the call and keeps the signal.
+forget_wait_signal() {
+  wait -p 1 2>/dev/null || :
+}
+
 # Discard the timer of a timed `read` that a trap abandoned. A trap that exits
 # from inside `read -t` (a nap, or end_transport's control reads) leaves that
 # read's timeout armed: Bash 5.1 keeps its SIGALRM pending, and later Bashes
@@ -292,7 +310,7 @@ run_transport_worker() {
   # Before control attachment no other process can safely resume that group, so
   # this worker does it while waiting below. After attachment the launcher owns
   # the bg/CONT handoff.
-  trap '[[ -e "$worker_runtime_dir/control.attached" ]] || kill -CONT 0 2>/dev/null || true' TSTP
+  trap 'forget_wait_signal; [[ -e "$worker_runtime_dir/control.attached" ]] || kill -CONT 0 2>/dev/null || true' TSTP
   # A trapped TSTP makes Bash wait statuses platform- and timing-dependent. In
   # practice, the same stop/resume race produced 128+TSTP, 255, and a later -1
   # that became 255, while the adapter's real exit was 126 or 127. Retrying wait
@@ -2071,6 +2089,7 @@ force_stop() {
   local status="$1"
 
   trap '' HUP INT TERM
+  forget_wait_signal
   # This trap can interrupt one of end_transport's timed reads, and it exits.
   # Those control reads run with an `IFS=` prefix, which stays in effect for
   # a trap run inside them; kill_transport_tree's field splitting then found
@@ -2104,6 +2123,8 @@ stop_transport() {
   trap 'force_stop 129' HUP
   trap 'force_stop 130' INT
   trap 'force_stop 143' TERM
+  # Not earlier: a second signal must find the traps above.
+  forget_wait_signal
 
   if [[ -z "$transport_pid" ]]; then
     # This can interrupt a nap between two sessions.
@@ -2671,9 +2692,9 @@ run_transport() {
   fi
 
   pending_signal=0
-  trap 'pending_signal=129' HUP
-  trap 'pending_signal=130' INT
-  trap 'pending_signal=143' TERM
+  trap 'forget_wait_signal; pending_signal=129' HUP
+  trap 'forget_wait_signal; pending_signal=130' INT
+  trap 'forget_wait_signal; pending_signal=143' TERM
   (
     trap '' INT TERM HUP
     exec tee "$stdout_log" <"$stdout_fifo" 6>&-
