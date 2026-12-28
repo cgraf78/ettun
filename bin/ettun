@@ -1141,9 +1141,22 @@ kill_tree() {
   # Word splitting is intentional: kill every numeric PID collected above.
   kill -KILL \$kill_list 2>/dev/null || :
 }
+# The supervisor asks this several times a second for as long as the tunnel lives.
+# Linux answers in /proc without starting a process, while its ps can read the
+# files of every process on the host for one PID: on a busy server four idle
+# tunnels kept a processor core busy with that. Elsewhere there is no such file,
+# and ps answers. The state follows the command name, which can hold anything,
+# also ") ", so look behind the last one.
+ettun_proc=/proc
 process_is_running() {
   process_pid=\$1
   kill -0 "\$process_pid" 2>/dev/null || return 1
+  process_state=
+  { IFS= read -r process_state <"\$ettun_proc/\$process_pid/stat"; } 2>/dev/null || :
+  case "\${process_state##*) }" in
+    [ZX]*) return 1 ;;
+    [A-Za-z]*) return 0 ;;
+  esac
   process_state=\$(ps -o stat= -p "\$process_pid" 2>/dev/null || :)
   case "\$process_state" in
     *Z*) return 1 ;;
@@ -1611,6 +1624,8 @@ publish_owner
 # models. Read only complete lines and treat unauthenticated content as disposable.
 read_control_line() {
   control_input=\$1
+  # Nearly always nothing has arrived. Say so without starting a process.
+  [ -s "\$control_input" ] || return 1
   control_line_count=\$(wc -l <"\$control_input" 2>/dev/null | awk '{ print \$1 }' || :)
   case "\$control_line_count" in ''|*[!0-9]*) return 1 ;; esac
   [ "\$control_line_count" -gt 0 ] || return 1

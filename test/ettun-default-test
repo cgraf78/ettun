@@ -2557,7 +2557,14 @@ if [[ -n "$real_flock" ]]; then
     sleep 0.1
   done
 fi
-_start_remote_supervisor "$remote_command" "$control_remote_port" "$stop_remote_port"
+# The stop race below holds the supervisor in the `wc` of one look, between "nothing
+# has arrived" and the check whether the listener still runs. Drop the look that
+# comes first and needs no process, so that every look gets there.
+race_look='  [ -s "$control_input" ] || return 1'
+race_command=${remote_command/$'\n'"$race_look"$'\n'/$'\n'}
+[[ $race_command != "$remote_command" ]] ||
+  _fail "remote supervisor: finds the look without a process"
+_start_remote_supervisor "$race_command" "$control_remote_port" "$stop_remote_port"
 sleep 0.3
 if [[ -z "$real_flock" || ! -e "$remote_owner" ]]; then
   _pass "remote startup lock: waits for a live same-key owner when flock is available"
@@ -2577,7 +2584,7 @@ else
   rm -f "$remote_owner" "$remote_state/control" \
     "$remote_fifos/$control_remote_port" "$remote_fifos/$stop_remote_port"
   rmdir "$remote_state" 2>/dev/null || true
-  _start_remote_supervisor "$remote_command" "$control_remote_port" "$stop_remote_port"
+  _start_remote_supervisor "$race_command" "$control_remote_port" "$stop_remote_port"
   _wait_for_file "$remote_owner" || _fail "remote supervisor: clean fallback starts"
 fi
 startup_lock_released=1
@@ -3000,13 +3007,15 @@ done
 # too rarely to provoke here. Both checks must then say that it is gone, but
 # still trust kill -0 where ps cannot tell. Stubs give each pair of answers.
 # With a last argument the check runs in a signal trap, right after a command
-# with that exit status, which must not leak into the answer.
+# with that exit status, which must not leak into the answer. The far check asks
+# /proc first; ETTUN_TEST_PROC stands in for it, and is missing by default.
 _process_check_probe() {
   local shell=$1 function=$2 source=$3
   shift 3
   "$shell" -c "$(sed -n "/^$function() {\$/,/^}\$/p" <<<"$source")"'
     nap_enabled=0
     looks=0
+    ettun_proc=${ETTUN_TEST_PROC:-/nonexistent}
     process_check=$1
     last_look=$2
     ps_answer=$3
@@ -3054,6 +3063,28 @@ for process_check in process_is_running process_is_live; do
       "$(_process_check_probe "$check_shell" "$process_check" "$check_source" 9 '' "$trap_status")"
   done
 done
+
+# Where /proc tells the state, the far check believes it and starts no ps: the
+# stub gives the opposite answer. A command name can look like the end of itself.
+# An unknown form is no answer, so then ps decides.
+fake_proc="$tmp/fake-proc"
+mkdir -p "$fake_proc/12345"
+while IFS='|' read -r proc_case proc_stat proc_ps proc_answer; do
+  printf '%b\n' "$proc_stat" >"$fake_proc/12345/stat"
+  _assert_eq "process_is_running: /proc, $proc_case" "$proc_answer" \
+    "$(ETTUN_TEST_PROC="$fake_proc" _process_check_probe sh process_is_running \
+      "$poll_command" 9 "$proc_ps")"
+done <<'EOF'
+a sleeping process|12345 (socat) S 1 2 3|Z|running
+a stopped process|12345 (socat) T 1 2 3|Z|running
+a zombie|12345 (socat) Z 1 2 3|S|gone
+a dead process|12345 (socat) X 1 2 3|S|gone
+a name like a zombie|12345 (a) Z 1) S 1 2 3|Z|running
+a zombie named like a live one|12345 (a) S 1) Z 1 2 3|S|gone
+a name with a line break, ps says live|12345 (a\nb) Z 1 2 3|S|running
+a name with a line break, ps says zombie|12345 (a\nb) S 1 2 3|Z|gone
+an empty line|\c|Z|gone
+EOF
 
 # Bash 5.1 can lose a child when a wake interrupts wait, and then blocks for
 # ever on it. The race itself is too rare for a test, so pin the rule that
@@ -3125,8 +3156,8 @@ rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
 # An interrupted start can leave the remote supervisor running with no
 # client, or with a client that never confirms. Shorten only the fixture's
 # attachment budget. The bootstrap and ordinary stop bounds stay unchanged.
-# The budget counts polls, and each poll runs several `ps`, which can take over
-# 0.1 s each on a host with thousands of processes. So give it very few polls,
+# The budget counts polls, and without /proc each poll runs several `ps`, which
+# can take over 0.1 s each on a host with many processes. So give it very few polls,
 # and start them for the partial client only once it waits for confirmation.
 attach_budget_line='attach_left=$((attach_seconds * ettun_hz))'
 attach_poll_line='    if [ "$attach_left" -le 0 ]; then break; fi'
@@ -3226,6 +3257,10 @@ rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
 # stub reports the chosen listener as a zombie while it still runs, so the
 # supervisor blocks in that listener's wait; a wake then arrives before the
 # listener exits cleanly. The supervisor must carry on and later stop cleanly.
+# It has to ask ps for that, as on a host without /proc.
+order_case=${mixed_remote/$'\nettun_proc=/proc\n'/$'\nettun_proc=/nonexistent\n'}
+[[ $order_case != "$mixed_remote" ]] ||
+  _fail "wake ordering: finds the supervisor's /proc folder"
 order_bin="$tmp/order-bin"
 order_zombies="$tmp/order-zombies"
 order_lied="$tmp/order-lied"
@@ -3246,7 +3281,7 @@ for order_listener in stop control; do
     "$tmp/remote-stop.pid" "$tmp/remote-control.pid"
   ETTUN_TEST_PS_ZOMBIES="$order_zombies" ETTUN_TEST_PS_LIED="$order_lied" \
     remote_path_prefix="$order_bin" \
-    _start_remote_supervisor "$mixed_remote" "$mixed_control" "$mixed_stop"
+    _start_remote_supervisor "$order_case" "$mixed_control" "$mixed_stop"
   order_supervisor_pid=$remote_pid
   order_listener_pid=
   if _wait_for_file "$order_pid_file"; then
@@ -3305,6 +3340,56 @@ for order_listener in stop control; do
     "ETTUN_COLLISION:" "$(<"$tmp/remote.stderr")"
   rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
 done
+# A tunnel stays attached for days, so on Linux its supervisor starts nothing but
+# the pause between two looks: ps can read the files of every process there.
+# Stubs log each launch once the tunnel is attached.
+if [[ ! -r /proc/self/stat ]]; then
+  printf '  SKIP: idle supervisor launch check requires /proc\n'
+else
+  idle_bin="$tmp/idle-bin"
+  idle_log="$tmp/idle.log"
+  mkdir -p "$idle_bin"
+  for idle_tool in ps wc awk sleep; do
+    printf -v idle_real_q '%q' "$(command -v "$idle_tool")"
+    [[ $idle_tool != ps ]] || idle_real_q=$real_ps_q
+    [[ $idle_tool != sleep ]] || idle_real_q=$real_sleep_q
+    _write_stub "$idle_bin/$idle_tool" \
+      "[[ ! -e '$idle_log' ]] || printf '%s\n' '$idle_tool' >>'$idle_log'" \
+      "exec $idle_real_q \"\$@\""
+  done
+  rm -f "${remote_data_dir:?}"/* "$idle_log" "$remote_fifos/$mixed_control.reply"
+  remote_path_prefix="$idle_bin" \
+    _start_remote_supervisor "$mixed_remote" "$mixed_control" "$mixed_stop"
+  _wait_for_file "$remote_state/control-ready.$mixed_token" ||
+    _fail "idle supervisor: waits for its client"
+  exec 9<>"$remote_fifos/$mixed_control"
+  printf '%s\nETTUN_CONFIRM:%s\n' "$mixed_token" "$mixed_token" >&9
+  _wait_for_line "$remote_fifos/$mixed_control.reply" "ETTUN_CONFIRMED:$mixed_token" ||
+    _fail "idle supervisor: attaches"
+  # It can still be in the poll that notices the attachment, so count from the
+  # second pause on.
+  : >"$idle_log"
+  idle_deadline=$((SECONDS + WAIT_DEADLINE_SECONDS))
+  while (($(grep -c '^sleep$' "$idle_log") < 5 && SECONDS < idle_deadline)); do
+    sleep 0.1
+  done
+  idle_launches=$(awk '$1 == "sleep" { pauses++ } pauses >= 2 && pauses < 5' \
+    "$idle_log" | sort | uniq -c | awk '{ printf "%s %s;", $1, $2 }')
+  _assert_eq "idle supervisor: starts nothing but its pauses" "3 sleep;" \
+    "$idle_launches"
+  _write_remote_fifo "$remote_fifos/$mixed_stop" "$mixed_token" ||
+    _fail "idle supervisor: stop listener accepts its token"
+  if ! _wait_for_processes_stopped "$remote_pid"; then
+    _report_remote_timeout "idle supervisor" "$remote_pid"
+    kill -KILL "$remote_pid" 2>/dev/null || true
+  fi
+  exec 9>&-
+  idle_exit=0
+  _reap "$remote_pid" "idle supervisor" "$tmp/remote.stderr" || idle_exit=$?
+  _assert_exit "idle supervisor: then stops cleanly" 0 "$idle_exit"
+  rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
+fi
+
 # Real relays: the control handler's wake must reach the supervisor through
 # each relay's actual process model, and only the supervisor.
 ettun_relays=()
