@@ -1964,6 +1964,13 @@ restart_delay=0
 ever_attached=0
 tunnel_claim=""
 tunnel_nonce=""
+# Which of a tunnel's port sets ("rounds") VIA can still hold; see pick_round.
+port_round=0
+held_round=-1
+tried_rounds=""
+tried_before=""
+unfit_rounds=""
+rounds_record=""
 
 # These globals are the launcher's cleanup ledger. Signal and EXIT traps can run
 # between any two startup steps, so each PID/marker is published immediately
@@ -2348,6 +2355,82 @@ claim_tunnel() {
   fi
 }
 
+# Choose port_round for the next session of a tunnel with a reverse route.
+#
+# A client that vanishes leaves its session on the ET server, with the listener
+# for the reverse route. A ready one stays until another launch replaces the far
+# supervisor. One that was cut off during its login is known to nobody, and can
+# stay for minutes or for good. A session that asks for the same port fails, and
+# other sessions on that ET 7.0 server can end too. Launches with the same
+# provider slot share their five port sets, so remember, also on disk:
+#   held_round    the set of the last ready session, or -1
+#   tried_rounds  the sets of sessions that never got ready, oldest first
+# unfit_rounds are the sets that contain a port of the route itself. Take the
+# lowest set that is in none of them, because the first ones have odd ports; then
+# the one tried longest ago; and the held one only if nothing else is left.
+pick_round() {
+  local round
+
+  for ((round = 0; round < MAX_RELAY_ATTEMPTS; round++)); do
+    if ((round != held_round)) && [[ "$tried_rounds$unfit_rounds" != *"$round"* ]]; then
+      port_round=$round
+      return
+    fi
+  done
+  for ((round = 0; round < ${#tried_rounds}; round++)); do
+    port_round=${tried_rounds:round:1}
+    [[ "$unfit_rounds" == *"$port_round"* ]] || return 0
+  done
+  ((held_round < 0)) || port_round=$held_round
+}
+
+# Read what earlier launches with this slot left. Call it before claim_tunnel. A
+# claim without this record can be from a killed ettun that kept none. That one
+# started with the first set, and used the second after one restart.
+load_rounds() {
+  local state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/ettun" held="" tried=""
+
+  rounds_record="$state_dir/ports.$tunnel_key.$remote_port_slot"
+  if { read -r held tried <"$rounds_record"; } 2>/dev/null; then
+    if [[ "$held" =~ ^(-1|[0-4])$ && "$tried" =~ ^[0-4]{0,5}$ ]]; then
+      held_round=$held
+      tried_rounds=$tried
+    fi
+  elif [[ -e "$state_dir/active.$tunnel_key" ]]; then
+    held_round=0
+    tried_rounds=1
+  fi
+}
+
+# The line has a fixed width and is written in place, so that a crash cannot empty
+# the file. Without the state directory there is no record. A launch that was
+# replaced can hear of that late, and must leave the record to its successor.
+save_rounds() {
+  [[ -n "$rounds_record" ]] && owns_tunnel || return 0
+  printf '%2d %-5s\n' "$held_round" "$tried_rounds" 1<>"$rounds_record" || :
+} 2>/dev/null
+
+# The session with port_round starts, and must be known even if this launch is
+# killed before it hears of it again.
+round_starts() {
+  tried_before=$tried_rounds
+  tried_rounds=${tried_rounds//$port_round/}$port_round
+  save_rounds
+}
+
+# It never reached VIA, so nothing changed there.
+round_was_offline() {
+  tried_rounds=$tried_before
+  save_rounds
+}
+
+# It is ready, and has replaced the last ready one.
+round_is_ready() {
+  held_round=$port_round
+  tried_rounds=${tried_rounds//$port_round/}
+  save_rounds
+}
+
 # A missing record names nobody else.
 owns_tunnel() {
   local owner=""
@@ -2618,6 +2701,8 @@ control_handoff_helper() {
               # terminal sessions, stop the group immediately afterward so the
               # launcher can observe the marker and perform one ordered bg/CONT.
               : >"$runtime_dir/control.attached"
+              # Also here, because a killed launch never sees the end.
+              round_is_ready
               [[ -z "$restart_record" ]] || remove_existing "$restart_record"
               if ((stop_for_handoff == 1)); then
                 kill -STOP -- "-$child_pid" 2>/dev/null ||
@@ -3245,6 +3330,7 @@ make_runtime_dir || exit 1
 exec 8<&0
 trap cleanup_local EXIT
 install_stop_traps
+[[ -z $remote_port_slot ]] || ((reverse_enabled == 0)) || load_rounds
 claim_tunnel || [[ -z "$restart_record" ]] || {
   printf 'ettun: could not record ownership of this tunnel\n' >&2
   exit 1
@@ -3286,16 +3372,16 @@ assign_slot_ports() {
 # collision marker, never an arbitrary ET or adapter failure.
 #
 # A session that ends after it was ready starts this over when restarts are on.
-# The port round keeps advancing then, because the server can still hold the
-# ports of the session that ended.
+# It does not return to the ports of the session that ended at once, because the
+# server can still hold them. With a reverse route pick_round decides.
 #
 # Linux gives plain outgoing connections source ports of one parity, even by
 # default (see choose_local_control_port), so even remote ports collide with
 # them now and then. VIA's setting is unknown here, so expect the default and
 # use odd ports first.
-port_round=0
 for ((attempt = 0; attempt < MAX_RELAY_ATTEMPTS; attempt++,
 port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
+  ((reverse_enabled == 0)) || pick_round
   if can_restart && ((local_enabled == 1)) &&
     port_bind_refused "$local_port"; then
     wait_to_restart "localhost:$local_port is in use"
@@ -3335,6 +3421,7 @@ port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
     # A skipped set must not end a launch that restarts. The few route ports
     # cannot rule out all five sets.
     ! can_restart || attempt=$((attempt - 1))
+    unfit_rounds="$unfit_rounds$port_round"
     continue
   fi
   choose_status=0
@@ -3390,6 +3477,7 @@ port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
     continue
   fi
   session_started=$SECONDS
+  round_starts
   run_transport "$tunnel_spec" "$reverse_tunnel_spec" "$remote_command" \
     "$retry_marker"
 
@@ -3402,6 +3490,7 @@ port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
   fi
   if ((session_attached == 1)); then
     ever_attached=1
+    round_is_ready
     if ((SECONDS - session_started >= RESTART_STABLE_SECONDS)); then
       restart_delay=0
     fi
@@ -3409,6 +3498,7 @@ port_round = (port_round + 1) % MAX_RELAY_ATTEMPTS)); do
   unreachable=0
   if network_failed; then
     unreachable=1
+    ((session_attached == 1)) || round_was_offline
     startup_retry=1
     failed_logins=0
   elif login_worked; then

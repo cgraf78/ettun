@@ -536,6 +536,145 @@ fi
 kill -TERM "$restart_pid"
 _finish_sessions "skipped port set"
 
+# With a provider's slot every launch has the same five port sets. A client that
+# was killed leaves its session on the ET server, and another session cannot have
+# the same reverse port there. So ettun remembers which sets can still be in use.
+# _launch_set SUFFIX SESSIONS [NAME=VALUE...] - start restart_route in slot 7.
+_launch_set() {
+  restart_suffix="-$1"
+  shift
+  _launch_sessions "$@" ETTUN_REMOTE_PORT_SLOT_V1=7
+}
+# The port set of each session of this launch, 0 to 4, from its relay port. Sets
+# 0 to 2 begin at the odd ones of the slot's twenty ports, 3 and 4 at the even
+# ones: see assign_slot_ports.
+_session_sets() {
+  awk '{
+    split($4, ports, /[:,]/)
+    role = (ports[2] - 49152 - 7) / 819
+    rank = role % 2 ? 10 + (role - 1) / 2 : role / 2
+    printf "%s%s", sep, rank / 4
+    sep = " "
+  }' "$restart_dir/log"
+}
+# Wait until ettun has recorded a ready session, and kill it as a reboot does.
+_kill_ready_launch() {
+  _wait_for_line_containing "$restart_dir/events" ready || _fail "$1: gets ready"
+  _wait_for_line_containing "$rounds_record" "$2" ||
+    _fail "$1: records its port set ($(cat "$rounds_record" 2>&1))"
+  kill -KILL "$restart_pid"
+  _reap "$restart_pid" "$1" 2>/dev/null || true
+}
+restart_port=$((restart_port + 1))
+restart_route=(--local "$restart_port" service.internal 443
+  --reverse 22024 127.0.0.1 22)
+restart_state="$test_home/state/ettun"
+rounds_key="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-l$restart_port-r22024"
+rounds_record="$restart_state/ports.$rounds_key.7"
+_launch_set first hold
+_kill_ready_launch "killed launch" " 0      "
+_assert_eq "port sets: the first launch starts with the first" 0 "$(_session_sets)"
+_launch_set second hold
+_kill_ready_launch "second launch" " 1      "
+_assert_eq "port sets: a launch after a killed one takes another" 1 "$(_session_sets)"
+# These log in, as far as anybody knows, but never get ready. The server can hold
+# their ports for some minutes, and still those of the killed launch.
+for restart_case in 0 2 3; do
+  _launch_set "unready-$restart_case" fail
+  _finish_sessions "launch that never gets ready"
+  _assert_eq "port sets: one more that never gets ready takes set $restart_case" \
+    "$restart_case" "$(_session_sets)"
+done
+_assert_file_content "port sets: records them all" " 1 023  " "$rounds_record"
+_launch_set restarts "end fail fail fail fail hold"
+_wait_for_sessions 6 || _fail "port sets: keeps trying"
+_assert_eq "port sets: restarts avoid the ready one, then take the oldest" \
+  "4 1 0 2 3 1" "$(_session_sets)"
+_wait_for_line_containing "$restart_dir/events" ready || _fail "port sets: gets ready"
+kill -TERM "$restart_pid"
+_finish_sessions "launch with restarts"
+# A session without a network never reached the server, so it changes nothing. The
+# one before it logged in.
+_launch_set offline "end early offline offline offline hold" "${stock_et[@]}"
+_wait_for_sessions 6 || _fail "port sets: outlasts a missing network"
+_assert_eq "port sets: a login that never got ready is remembered in an outage" \
+  "4 1 0 0 0 0" "$(_session_sets)"
+kill -TERM "$restart_pid"
+_finish_sessions "launch without a network"
+# A ready session replaces the last ready one, but not one that was cut off during
+# its login: nobody knows that one.
+rm -f "$rounds_record"
+_launch_set cut fail
+_finish_sessions "launch that is cut off"
+_launch_set after-cut hold
+_kill_ready_launch "launch after a cut one" " 1 0    "
+_launch_set after-both hold
+_wait_for_sessions 1 || _fail "port sets: starts after both"
+_assert_eq "port sets: a ready session does not free a cut one" 2 "$(_session_sets)"
+kill -TERM "$restart_pid"
+_finish_sessions "launch after both"
+# A launch that was replaced leaves the record to its successor.
+rm -f "$rounds_record"
+_launch_set replaced replaced ETTUN_TEST_CLAIM="$restart_state/active.$rounds_key"
+_finish_sessions "replaced launch"
+_assert_file_content "port sets: a replaced launch records nothing more" "-1 0    " \
+  "$rounds_record"
+rm -f "$restart_state/active.$rounds_key"
+# An older ettun kept no such record. Its claim shows that it was killed, but not
+# whether it had restarted.
+rm -f "$rounds_record"
+printf 'an-older-launch\n' >"$restart_state/active.$rounds_key"
+_launch_set older hold
+_wait_for_sessions 1 || _fail "port sets: starts after an older ettun"
+_assert_eq "port sets: a killed older ettun may hold the first two" 2 "$(_session_sets)"
+kill -TERM "$restart_pid"
+_finish_sessions "launch after an older ettun"
+# A damaged record says nothing.
+for restart_case in "" " 7      " " x 1    " " 0 15   " " 0 012340"; do
+  printf '%s\n' "$restart_case" >"$rounds_record"
+  _launch_set "record-${restart_case//[^0-9x]/_}" fail
+  _finish_sessions "launch with a damaged record"
+  _assert_eq "port sets: ignores the record '$restart_case'" 0 "$(_session_sets)"
+done
+# The first set of slot 7 contains the target port, so no session can use it.
+restart_port=$((restart_port + 1))
+restart_route=(--local "$restart_port" service.internal 49159
+  --reverse 22024 127.0.0.1 22)
+_launch_set unfit "end hold"
+_wait_for_sessions 2 || _fail "port sets: restarts although one set is unfit"
+_assert_eq "port sets: leaves out one with a port of the route" "1 2" "$(_session_sets)"
+kill -TERM "$restart_pid" 2>/dev/null || true
+_finish_sessions "launch with an unfit set"
+restart_suffix=""
+
+# The same choice for every kind of record. The third column holds the sets that
+# contain a port of the route itself; they must not make it try for ever.
+rounds_unit="$tmp/pick-round.sh"
+sed -n '/^pick_round() {$/,/^}$/p' "$SCRIPT" >"$rounds_unit"
+while IFS='|' read -r held_round tried_rounds unfit_rounds rounds_expected; do
+  _assert_eq "port sets: ready '$held_round', tried '$tried_rounds', unfit '$unfit_rounds'" \
+    "$rounds_expected" "$(
+      # shellcheck disable=SC2034 # The function that is read next uses it.
+      MAX_RELAY_ATTEMPTS=5
+      port_round=9
+      # shellcheck source=/dev/null
+      . "$rounds_unit"
+      pick_round
+      printf '%s' "$port_round"
+    )"
+done <<'EOF'
+-1|||0
+-1|0123||4
+-1|01234||0
+0|||1
+0|1||2
+0|21|34|2
+0|21|234|1
+0||1234|0
+3|0124||0
+4||0|1
+EOF
+
 # A server that never answers may lack a tool that the bootstrap needs, so it
 # does not log in for ever.
 _start_sessions "early"

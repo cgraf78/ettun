@@ -392,6 +392,17 @@ parity of `ip_local_port_range`'s start (even by default) while any remain, so
 an unrelated health check or similar connection practically never holds a
 preferred candidate by the time the transport binds it.
 
+A client that vanishes, for example in a reboot, leaves its session on the ET
+server: a ready one until a later launch of the same tunnel replaces it, one
+that was cut off during its login for minutes or longer. A launch that asks for
+the same reverse transport port fails, and with ET 7.0 other sessions on the
+server can end too. Launches with the same slot share their ports. With a slot
+and a reverse route ettun therefore records in
+`${XDG_STATE_HOME:-$HOME/.local/state}/ettun/ports.TUNNEL.SLOT` which of the
+five attempts' ports the last ready session used, and which belong to sessions
+that never got ready. It prefers the others, and then the ones used longest ago.
+Without that directory it keeps no record.
+
 On a host without `ss`, each `lsof` run can take a second or more, so a
 start that forwards a local port lists every TCP socket with `lsof` once, at
 the local-port check, and the first local-control choice reuses that list
