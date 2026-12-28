@@ -115,7 +115,11 @@ nap_probe() {
 
   nap_enabled=0
   nap_wanted || return 0
-  read -r -t 0.01 -u 6 _ 2>/dev/null || probe_status=$?
+  # Not in this process, for the reason given at nap_among_children. The launcher
+  # runs this with signal traps that only set a flag, and would hang on a Ctrl-C
+  # that comes just as the timeout expires.
+  (read -r -t 0.01 -u 6 _) >/dev/null 2>&1 &
+  wait "$!" 2>/dev/null || probe_status=$?
   ((probe_status <= 128)) || nap_enabled=1
   return 0
 }
@@ -144,12 +148,12 @@ nap() {
   return 0
 }
 
-# Pause like nap, for a loop in which a child of this process is likely to exit.
-# In Bash 5.0 and 5.1 a timed read can miss its own timeout when a child exits
-# just as it expires, and then it never returns. A subshell without children
-# takes the read here, and this process waits for it, which a child's exit
-# cannot break. The subshell gives up stdout so that it cannot hold a caller's
-# pipe open after a forced stop.
+# Pause like nap, for a loop in which a child of this process is likely to exit, or
+# a signal trap that does not exit is likely to run. In Bash 5.0 and 5.1 a timed
+# read can miss its own timeout when either happens just as it expires, and then
+# it never returns. A subshell without children or traps takes the read here, and
+# this process waits for it, which neither can break. The subshell gives up
+# stdout so that it cannot hold a caller's pipe open after a forced stop.
 nap_among_children() {
   local nap_status=0
 
@@ -2227,7 +2231,8 @@ end_transport() {
     # whole seconds, hence the extra second. Keeping both means neither cheap
     # polls nor slow attempts over a stalled link can make the wait shorter.
     giveup_at=$((stop_started + 5 + 1))
-    while transport_is_running; do
+    zombie_check_cs=0
+    while transport_is_running 25; do
       if ((stop_connected == 0)) && open_control_stream; then
         control_role=""
         if IFS= read -r -t 2 -u 9 control_role 2>/dev/null &&
@@ -2251,7 +2256,9 @@ end_transport() {
           ((stop_deadline >= SECONDS + 12)) || stop_deadline=$((SECONDS + 12))
         fi
       fi
-      transport_is_running || return
+      # The full check at the top of each round finds a zombie. A second one here
+      # would only launch another ps.
+      kill -0 "$transport_pid" 2>/dev/null || return
       if ((stop_connected == 0 && wait_count >= 20 && SECONDS >= giveup_at)); then
         break
       fi
@@ -2868,9 +2875,8 @@ run_transport() {
         break
       fi
       # Keep the launcher foreground so Ctrl-C reaches its pending-signal trap
-      # while the worker is still gated. Those traps only set a flag, so a
-      # builtin nap is safe here.
-      nap 0.01
+      # while the worker is still gated. A plain nap could miss that Ctrl-C.
+      nap_among_children 0.01
     done
 
     if ((pending_signal != 0)); then
