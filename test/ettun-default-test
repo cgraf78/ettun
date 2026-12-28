@@ -2471,6 +2471,9 @@ PY
   [[ "$tampered_payload" != "$transport_remote_payload" ]] ||
     tampered_payload="${transport_remote_payload%?}Y"
   _bootstrap_exchange "$tampered_payload" >/dev/null
+  # It listens again only once it has judged that payload. An earlier look would
+  # find nothing decoded, whatever it does.
+  _bootstrap_exchange "" "$tmp/decoder.stderr" >/dev/null 2>&1 || true
   if kill -0 "$decoder_pid" 2>/dev/null && [[ ! -e "$base64_invoked" ]]; then
     _pass "remote bootstrap authentication: rejects a same-size altered payload before decoding"
   else
@@ -3003,6 +3006,50 @@ for stuck_case in accepted unasked other-token other-process; do
   rm -rf "$stuck_dir"
 done
 
+# The PIDs in the record of a dead owner can belong to other processes by now.
+# A takeover must leave those alone: their command lines name no listener.
+bystander_dead=$(sh -c 'echo "$$"')
+tail -f /dev/null &
+bystander_pid=$!
+rm -rf "$poll_cache"
+mkdir -p "$poll_state"
+printf '%s 49999 %s %s 49998 49997 %s %s %s 22023\n' "$stuck_token" "$bystander_dead" \
+  "$bystander_pid" "$bystander_pid" "$bystander_pid" "$bystander_pid" >"$poll_state/owner"
+: >"$poll_sleep_log"
+poll_output=$(PATH="$poll_bin:$test_system_path" HOME="$tmp" \
+  XDG_CACHE_HOME="$poll_cache" ETTUN_TEST_SLEEP_LOG="$poll_sleep_log" \
+  sh -c "$poll_command" 2>&1) || true
+_assert_not_contains "dead owner: its state is taken over" "stale-owner" "$poll_output"
+# The stubs let no listener start, which it reports only after the takeover.
+_assert_contains "dead owner: the new supervisor goes on" "ETTUN_COLLISION:" "$poll_output"
+if kill -0 "$bystander_pid" 2>/dev/null; then
+  _pass "dead owner: a process that has one of its PIDs now stays alive"
+else
+  _fail "dead owner: a process that has one of its PIDs now stays alive"
+fi
+kill -KILL "$bystander_pid" 2>/dev/null || true
+_reap "$bystander_pid" "dead owner: bystander" 2>/dev/null || true
+
+# Everything that listens on VIA is for this client only. The relay asks for no
+# token, so on another address the target would be open to the whole network.
+for bind_script in "$mixed_remote" "$remote_transport_command"; do
+  bind_name=supervisor bind_count=5
+  [[ $bind_script == "$mixed_remote" ]] || bind_name=bootstrap bind_count=1
+  bind_socat=$(grep -oE 'socat (-u )?(- )?"TCP-LISTEN:[^ ]*' <<<"$bind_script")
+  _assert_eq "$bind_name: every socat listener binds loopback" "" \
+    "$(grep -v ',bind=127\.0\.0\.1[,"]' <<<"$bind_socat")"
+  # A command can go on in the next line, so join those first. The bootstrap also
+  # ends in a backslash, and BSD sed drops a last line that asks for another.
+  bind_ncat=$(sed -e ':join' -e '/\\$/{$!N;s/\\\n//;t join' -e '}' <<<"$bind_script" |
+    grep -o 'ncat --listen.*')
+  _assert_eq "$bind_name: every ncat listener binds loopback" "" \
+    "$(grep -Ev ' 127\.0\.0\.1 +"\$' <<<"$bind_ncat")"
+  # Positive control: a missing listener would satisfy both checks. The supervisor
+  # has the report, relay, reverse, stop and control ones.
+  _assert_eq "$bind_name: the check sees each listener" "$bind_count $bind_count" \
+    "$(grep -c . <<<"$bind_socat") $(grep -c . <<<"$bind_ncat")"
+done
+
 # A killed process can be reaped between the kill -0 and the ps of one check,
 # too rarely to provoke here. Both checks must then say that it is gone, but
 # still trust kill -0 where ps cannot tell. Stubs give each pair of answers.
@@ -3340,6 +3387,66 @@ for order_listener in stop control; do
     "ETTUN_COLLISION:" "$(<"$tmp/remote.stderr")"
   rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
 done
+# Attach to the supervisor of $mixed_remote on fd 9, and hold the stream open.
+_attach_mixed_remote() {
+  _wait_for_file "$remote_state/control-ready.$mixed_token" ||
+    _fail "$1: waits for its client"
+  exec 9<>"$remote_fifos/$mixed_control"
+  printf '%s\nETTUN_CONFIRM:%s\n' "$mixed_token" "$mixed_token" >&9
+  _wait_for_line "$remote_fifos/$mixed_control.reply" "ETTUN_CONFIRMED:$mixed_token" ||
+    _fail "$1: attaches"
+}
+
+# A relay that dies under a ready tunnel must end the supervisor, and with it the
+# session. Otherwise the tunnel looks alive for ever and carries nothing.
+for lost_relay in local reverse; do
+  lost_port=$mixed_relay_port lost_status=75 lost_reason=ETTUN_COLLISION:
+  if [[ $lost_relay == reverse ]]; then
+    lost_port=$mixed_reverse_port lost_status=73 lost_reason=:73:reverse-listener
+  fi
+  rm -f "${remote_data_dir:?}"/* "$remote_fifos/$mixed_control.reply"
+  _start_remote_supervisor "$mixed_remote" "$mixed_control" "$mixed_stop"
+  _wait_for_file "$remote_data_dir/$lost_port.pid" ||
+    _fail "lost $lost_relay relay: starts"
+  _attach_mixed_remote "lost $lost_relay relay"
+  # The supervisor is ready to notice only once it holds the attachment.
+  sleep 0.3
+  kill -KILL "$(<"$remote_data_dir/$lost_port.pid")"
+  if _wait_for_processes_stopped "$remote_pid"; then
+    _pass "lost $lost_relay relay: ends a ready tunnel"
+  else
+    _fail "lost $lost_relay relay: ends a ready tunnel"
+    kill -TERM "$remote_pid" 2>/dev/null || true
+  fi
+  exec 9>&-
+  lost_exit=0
+  _reap "$remote_pid" "lost $lost_relay relay" "$tmp/remote.stderr" || lost_exit=$?
+  _assert_exit "lost $lost_relay relay: has its own status" "$lost_status" "$lost_exit"
+  _assert_contains "lost $lost_relay relay: says why" "$lost_reason" \
+    "$(<"$tmp/remote.stderr")"
+  kill -KILL "$(<"$remote_data_dir/$lost_port.child.pid")" 2>/dev/null || true
+  rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
+done
+
+# A supervisor that ends late must leave the state of its successor alone.
+rm -f "${remote_data_dir:?}"/* "$remote_fifos/$mixed_control.reply"
+_start_remote_supervisor "$mixed_remote" "$mixed_control" "$mixed_stop"
+_wait_for_file "$remote_state/control-ready.$mixed_token" ||
+  _fail "late end: waits for its client"
+printf '%s 49999 1 0 49998 49997 0 0 0 0\n' "$other_token" >"$remote_owner"
+kill -TERM "$remote_pid"
+if ! _wait_for_processes_stopped "$remote_pid"; then
+  _report_remote_timeout "late end" "$remote_pid"
+  kill -KILL "$remote_pid" 2>/dev/null || true
+fi
+late_exit=0
+_reap "$remote_pid" "late end" "$tmp/remote.stderr" || late_exit=$?
+_assert_exit "late end: ends in order" 143 "$late_exit"
+_assert_contains "late end: keeps the owner record of the successor" "$other_token" \
+  "$(cat "$remote_owner" 2>&1)"
+rm -rf "$remote_state"
+rm -f "$remote_fifos/$mixed_control" "$remote_fifos/$mixed_stop"
+
 # A tunnel stays attached for days, so on Linux its supervisor starts nothing but
 # the pause between two looks: ps can read the files of every process there.
 # Stubs log each launch once the tunnel is attached.
@@ -3360,12 +3467,7 @@ else
   rm -f "${remote_data_dir:?}"/* "$idle_log" "$remote_fifos/$mixed_control.reply"
   remote_path_prefix="$idle_bin" \
     _start_remote_supervisor "$mixed_remote" "$mixed_control" "$mixed_stop"
-  _wait_for_file "$remote_state/control-ready.$mixed_token" ||
-    _fail "idle supervisor: waits for its client"
-  exec 9<>"$remote_fifos/$mixed_control"
-  printf '%s\nETTUN_CONFIRM:%s\n' "$mixed_token" "$mixed_token" >&9
-  _wait_for_line "$remote_fifos/$mixed_control.reply" "ETTUN_CONFIRMED:$mixed_token" ||
-    _fail "idle supervisor: attaches"
+  _attach_mixed_remote "idle supervisor"
   # It can still be in the poll that notices the attachment, so count from the
   # second pause on.
   : >"$idle_log"

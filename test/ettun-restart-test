@@ -1054,6 +1054,25 @@ else
   _fail "no traffic: records the wait"
 fi
 _assert_eq "no traffic: asks once" "mute asked 1" "$(tail -n 1 "$restart_dir/events")"
+# Watch the record until the wait was renewed. An answer that never came must not
+# show up in between.
+traffic_seen=""
+restart_deadline=$((SECONDS + WAIT_DEADLINE_SECONDS))
+while ((SECONDS < restart_deadline)); do
+  traffic_word="" traffic_seconds=0
+  read -r traffic_word traffic_seconds 2>/dev/null <"$traffic_record" || true
+  [[ "$traffic_seen" == *"$traffic_word $traffic_seconds;"* ]] ||
+    traffic_seen+="$traffic_word $traffic_seconds;"
+  ((traffic_seconds < 10)) || break
+  sleep 0.1
+done
+# Now and then a look takes two seconds, and the wait skips a number.
+if [[ "$traffic_seen" =~ waiting\ 1[0-9]\; ]]; then
+  _pass "no traffic: renews the wait"
+else
+  _fail "no traffic: renews the wait (saw '$traffic_seen')"
+fi
+_assert_not_contains "no traffic: never claims an answer" "answered" "$traffic_seen"
 : >"$restart_dir/release"
 if _wait_for_line_containing "$traffic_record" "answered"; then
   _pass "traffic returns: records the late answer"
