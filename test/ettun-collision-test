@@ -540,6 +540,15 @@ _assert_eq "signal handling: the recorder sees ettun's own launches" 1 \
 if ((nap_bash_major >= 5)); then
   _assert_eq "signal handling: the unanswered stop's polls launch no sleep" "" \
     "$(_recorded_launches "$signal_record" sleep stop)"
+  # A slow ps used to double the wait: two for each of the 20 polls. The slack is
+  # for ending the process tree afterwards.
+  signal_ps_stop=$(_recorded_count "$signal_record" ps stop)
+  if [[ -n $signal_seconds ]] &&
+    _count_within_rate "$signal_ps_stop" 2 "$signal_seconds" 8; then
+    _pass "signal handling: the unanswered stop polls ps at most twice a second"
+  else
+    _fail "signal handling: the unanswered stop polls ps at most twice a second ($signal_ps_stop in ${signal_seconds:-?}s)"
+  fi
 fi
 if _wait_for_processes_stopped "$signal_transport_pid" "$signal_child_pid"; then
   _pass "signal handling: terminates the adapter process tree"
@@ -1534,7 +1543,9 @@ wait_signal_result=$(
   forget_wait_signal 2>&1
   printf 'status %s' "$?"
   ((SECONDS - started < 10)) || printf ', slow'
-  kill "$!"
+  # Not TERM: one that arrives before the child has become `sleep` is lost, and
+  # this substitution then lasts as long as the sleep.
+  kill -KILL "$!"
 )
 _assert_eq "leftover signal: forgetting it is silent and does not wait" "status 0" "$wait_signal_result"
 
