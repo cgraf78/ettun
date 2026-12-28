@@ -3,6 +3,9 @@
 # The shared fixture supplies the test globals in the namespace body.
 # shellcheck disable=SC2154
 
+# shellcheck source=lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
+
 # Report whether a socket exists whose local and remote ports are both the
 # given port: the signature of a TCP self-connection, where a probe
 # connected to itself. Any state counts, since the closing handshake may
